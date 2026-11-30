@@ -20,6 +20,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MergeType
+import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Code
@@ -42,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -54,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import com.example.core.AstDiffEngine
 import com.example.data.cloud.RepositoryDoc
 import com.example.data.cloud.StackedDiffDoc
+import com.example.ui.components.AstDiffVisualTree
 import com.example.ui.components.DiffLineRow
 import com.example.ui.components.EmptyWorkspaceCard
 import com.example.ui.components.ObsidianCard
@@ -96,7 +99,7 @@ fun DiffViewerScreen(
         repoDiffs.firstOrNull { it.id == selectedDiffId } ?: repoDiffs.firstOrNull()
     }
 
-    var astMode by remember(activeDiff?.id) { mutableStateOf(true) }
+    var diffViewMode by remember(activeDiff?.id) { mutableIntStateOf(0) } // 0=AST Tree, 1=AST Lines, 2=Raw Unified
     var showChainDialog by remember { mutableStateOf(false) }
 
     when (diffsState) {
@@ -142,7 +145,7 @@ fun DiffViewerScreen(
     val diff = activeDiff ?: return
     val isBusy = busyDiffId == diff.id
     val analysis = remember(diff.rawPatch) { AstDiffEngine.analyzePatch(diff.rawPatch) }
-    val visibleLines = if (astMode) analysis.structuralLines else analysis.rawLines
+    val visibleLines = if (diffViewMode == 1) analysis.structuralLines else analysis.rawLines
     val patchSha256 = remember(diff.id, diff.rawPatch) {
         val digest = MessageDigest.getInstance("SHA-256")
             .digest("${diff.id}:${diff.rawPatch}".toByteArray(Charsets.UTF_8))
@@ -415,7 +418,7 @@ fun DiffViewerScreen(
             }
         }
 
-        // AST Structural vs Raw Unified Diff viewer
+        // Visual AST Tree / AST Lines / Raw Unified Diff viewer
         item {
             ObsidianCard(modifier = Modifier.fillMaxWidth()) {
                 Column(
@@ -423,30 +426,39 @@ fun DiffViewerScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = astMode,
-                                onClick = { astMode = true },
-                                label = { Text("AST Structural") },
-                                leadingIcon = {
-                                    Icon(Icons.Rounded.FilterAlt, contentDescription = null, modifier = Modifier.size(16.dp))
-                                },
-                                modifier = Modifier.testTag("diff_viewer_ast_chip")
-                            )
-                            FilterChip(
-                                selected = !astMode,
-                                onClick = { astMode = false },
-                                label = { Text("Raw Unified") },
-                                leadingIcon = {
-                                    Icon(Icons.Rounded.Code, contentDescription = null, modifier = Modifier.size(16.dp))
-                                },
-                                modifier = Modifier.testTag("diff_viewer_raw_chip")
-                            )
-                        }
+                        FilterChip(
+                            selected = diffViewMode == 0,
+                            onClick = { diffViewMode = 0 },
+                            label = { Text("AST Tree") },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.AccountTree, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            modifier = Modifier.testTag("diff_viewer_ast_tree_chip")
+                        )
+                        FilterChip(
+                            selected = diffViewMode == 1,
+                            onClick = { diffViewMode = 1 },
+                            label = { Text("AST Lines") },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.FilterAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            modifier = Modifier.testTag("diff_viewer_ast_chip")
+                        )
+                        FilterChip(
+                            selected = diffViewMode == 2,
+                            onClick = { diffViewMode = 2 },
+                            label = { Text("Raw Unified") },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Code, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            modifier = Modifier.testTag("diff_viewer_raw_chip")
+                        )
                         TelemetryPill(
                             text = "${analysis.noiseFilteredCount} noise stripped",
                             accentColor = kestrel.amber,
@@ -471,24 +483,28 @@ fun DiffViewerScreen(
                         }
                     }
 
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(kestrel.surfaceDeep)
-                            .border(1.dp, kestrel.borderSubtle, RoundedCornerShape(8.dp))
-                            .padding(vertical = 6.dp)
-                    ) {
-                        if (visibleLines.isEmpty()) {
-                            Text(
-                                text = "No structural lines remaining after AST formatting filter.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = kestrel.textMuted,
-                                modifier = Modifier.padding(12.dp)
-                            )
-                        } else {
-                            visibleLines.take(180).forEach { line ->
-                                DiffLineRow(line = line)
+                    if (diffViewMode == 0) {
+                        AstDiffVisualTree(analysis = analysis)
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(kestrel.surfaceDeep)
+                                .border(1.dp, kestrel.borderSubtle, RoundedCornerShape(8.dp))
+                                .padding(vertical = 6.dp)
+                        ) {
+                            if (visibleLines.isEmpty()) {
+                                Text(
+                                    text = "No structural lines remaining after AST formatting filter.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = kestrel.textMuted,
+                                    modifier = Modifier.padding(12.dp)
+                                )
+                            } else {
+                                visibleLines.take(180).forEach { line ->
+                                    DiffLineRow(line = line)
+                                }
                             }
                         }
                     }

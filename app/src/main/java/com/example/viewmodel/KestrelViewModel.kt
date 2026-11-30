@@ -15,6 +15,7 @@ import com.example.core.AstDiffEngine
 import com.example.core.CdcChunker
 import com.example.core.Mesh3DData
 import com.example.core.ObjMeshParser
+import com.example.core.Phase1BlueprintFiles
 import com.example.core.SymbolIndexer
 import com.example.data.ai.KestrelAiService
 import com.example.data.ai.McpToolTrace
@@ -1001,41 +1002,63 @@ class KestrelViewModel(
         _editorAiAssistState.value = EditorAiAssistState.Idle
     }
 
-    private fun buildUnifiedDiffPatch(filePath: String, before: String, after: String): String {
-        val oldLines = if (before.isEmpty()) emptyList() else before.lines()
-        val newLines = if (after.isEmpty()) emptyList() else after.lines()
-        val sb = StringBuilder()
-        sb.appendLine("diff --git a/$filePath b/$filePath")
-        sb.appendLine("--- a/$filePath")
-        sb.appendLine("+++ b/$filePath")
-        sb.appendLine("@@ -1,${oldLines.size} +1,${newLines.size} @@")
-
-        val maxLen = maxOf(oldLines.size, newLines.size)
-        var changedAny = false
-        for (i in 0 until maxLen) {
-            val oldLine = oldLines.getOrNull(i)
-            val newLine = newLines.getOrNull(i)
-            when {
-                oldLine == newLine && oldLine != null -> sb.appendLine(" $oldLine")
-                oldLine != null && newLine != null -> {
-                    sb.appendLine("-$oldLine")
-                    sb.appendLine("+$newLine")
-                    changedAny = true
-                }
-                oldLine != null -> {
-                    sb.appendLine("-$oldLine")
-                    changedAny = true
-                }
-                newLine != null -> {
-                    sb.appendLine("+$newLine")
-                    changedAny = true
+    fun scaffoldPhase1MonorepoFiles(
+        repoId: String,
+        onDone: (firstFileKey: String) -> Unit = {}
+    ) {
+        if (repoId.isBlank()) {
+            _snackbarMessage.value = "Create or select a repository first"
+            return
+        }
+        viewModelScope.launch {
+            val entities = Phase1BlueprintFiles.phase1Files.map { bp ->
+                CachedFileEntity(
+                    fileKey = "$repoId::${bp.path}",
+                    repoId = repoId,
+                    path = bp.path,
+                    language = bp.language,
+                    sizeBytes = bp.content.toByteArray(Charsets.UTF_8).size,
+                    content = bp.content,
+                    cachedAtMs = System.currentTimeMillis()
+                )
+            }
+            localDao.upsertFiles(entities)
+            val symbols = entities.flatMap { file ->
+                SymbolIndexer.extractSymbols(file.content).map { sym ->
+                    IndexedSymbolEntity(
+                        repoId = repoId,
+                        filePath = file.path,
+                        symbolName = sym.name,
+                        symbolKind = sym.kind,
+                        lineNumber = sym.lineNumber,
+                        signature = sym.signature
+                    )
                 }
             }
+            if (symbols.isNotEmpty()) {
+                localDao.insertSymbols(symbols)
+                cloudRepo.updateRepoSymbolCount(repoId, localDao.countSymbolsForRepo(repoId))
+            }
+            val firstFile = entities.firstOrNull { it.path.endsWith("model.fga") } ?: entities.first()
+            _selectedFileContent.value = firstFile
+            appendConsoleLog(
+                category = "SCAFFOLD",
+                message = "Scaffolded ${entities.size} Phase 1 monorepo files (OpenFGA, Docker, Envoy, NATS, Proto, Go) • ${symbols.size} AST symbols indexed",
+                level = ConsoleLogLevel.AUDIT,
+                digestSource = entities.joinToString("|") { it.path }
+            )
+            _snackbarMessage.value = "Scaffolded ${entities.size} Phase 1 files into hierarchical explorer"
+            onDone(firstFile.fileKey)
         }
-        if (!changedAny && newLines.isNotEmpty()) {
-            sb.appendLine("+// Ref-CAS snapshot verified for $filePath")
+    }
+
+    private fun buildUnifiedDiffPatch(filePath: String, before: String, after: String): String {
+        val patch = AstDiffEngine.buildUnifiedPatch(filePath, before, after)
+        return if (patch.lines().none { it.startsWith("+") && !it.startsWith("+++") } && after.isNotEmpty()) {
+            "$patch\n+// Ref-CAS snapshot verified for $filePath"
+        } else {
+            patch
         }
-        return sb.toString().trimEnd()
     }
 
     // --- MULTI-AGENT AI & LIVE MCP WORKSPACE ---

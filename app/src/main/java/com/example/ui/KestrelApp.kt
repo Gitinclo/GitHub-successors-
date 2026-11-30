@@ -385,6 +385,9 @@ fun KestrelApp(
                                     }
                                 },
                                 onOpenCodeEditor = { navigationManager.openCodeEditor() },
+                                onScaffoldPhase1 = { repoId ->
+                                    viewModel.scaffoldPhase1MonorepoFiles(repoId)
+                                },
                                 onImportPrAsDiff = { repo, pr -> viewModel.importGitHubPrAsStackedDiff(repo, pr) },
                                 onToggleRepoModules = { repo, mcp, preview, vault ->
                                     viewModel.toggleRepoModules(repo, mcp, preview, vault)
@@ -420,6 +423,9 @@ fun KestrelApp(
                                 },
                                 onCreateNewFile = { repoId, path, content, onCreated ->
                                     viewModel.createNewEditorFile(repoId, path, content, onCreated)
+                                },
+                                onScaffoldPhase1 = { repoId, onDone ->
+                                    viewModel.scaffoldPhase1MonorepoFiles(repoId, onDone)
                                 },
                                 onCommitAsStackedDiff = { repoId, path, before, after, title, layer, onCommitted ->
                                     viewModel.commitEditorFileAsStackedDiff(

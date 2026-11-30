@@ -58,6 +58,7 @@ import com.example.data.local.CachedFileEntity
 import com.example.data.local.IndexedSymbolEntity
 import com.example.data.remote.GitHubPullRequestDto
 import com.example.ui.components.EmptyWorkspaceCard
+import com.example.ui.components.FileTreeNavigator
 import com.example.ui.components.ObsidianCard
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.TelemetryPill
@@ -81,6 +82,7 @@ fun ReposScreen(
     onImportGitHubRepo: (String) -> Unit,
     onOpenFileInEditor: (RepositoryDoc, CachedFileEntity) -> Unit,
     onOpenCodeEditor: () -> Unit,
+    onScaffoldPhase1: (String) -> Unit,
     onImportPrAsDiff: (RepositoryDoc, GitHubPullRequestDto) -> Unit,
     onToggleRepoModules: (RepositoryDoc, Boolean, Boolean, Boolean) -> Unit
 ) {
@@ -338,15 +340,12 @@ fun ReposScreen(
                             0 -> {
                                 item {
                                     Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(
-                                            text = "Tap any file to edit in Code Editor",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = kestrel.textMuted
-                                        )
                                         OutlinedButton(
                                             onClick = onOpenCodeEditor,
                                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
@@ -356,13 +355,22 @@ fun ReposScreen(
                                             Spacer(Modifier.width(4.dp))
                                             Text("Open Editor")
                                         }
+                                        OutlinedButton(
+                                            onClick = { onScaffoldPhase1(activeRepo.id) },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                            modifier = Modifier.testTag("repos_scaffold_phase1_button")
+                                        ) {
+                                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Scaffold Phase 1 Tree")
+                                        }
                                     }
                                 }
                                 if (cachedFiles.isEmpty()) {
                                     item {
                                         ObsidianCard(modifier = Modifier.fillMaxWidth()) {
                                             Text(
-                                                text = "No source files cached yet. Import a GitHub repo or open the Code Editor to create a new file in Room.",
+                                                text = "No source files cached yet. Import a GitHub repo, scaffold the Phase 1 monorepo tree, or open the Code Editor to create a new file in Room.",
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = kestrel.textMuted,
                                                 modifier = Modifier.padding(14.dp)
@@ -370,43 +378,13 @@ fun ReposScreen(
                                         }
                                     }
                                 } else {
-                                    items(cachedFiles, key = { it.fileKey }) { file ->
-                                        ObsidianCard(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable { onOpenFileInEditor(activeRepo, file) }
-                                                .testTag("repo_file_${file.path}")
-                                        ) {
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(12.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                            ) {
-                                                Icon(
-                                                    Icons.Rounded.Description,
-                                                    contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                                Column(modifier = Modifier.weight(1f)) {
-                                                    Text(
-                                                        text = file.path,
-                                                        style = MaterialTheme.typography.labelMedium,
-                                                        color = MaterialTheme.colorScheme.onSurface,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                    Text(
-                                                        text = if (file.content.isNotBlank()) "Cached locally • Tap to edit • ${formatByteSize(file.sizeBytes)}"
-                                                        else "Tap to fetch & open in Editor • ${formatByteSize(file.sizeBytes)}",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = if (file.content.isNotBlank()) kestrel.emerald else kestrel.textMuted
-                                                    )
-                                                }
-                                            }
-                                        }
+                                    item {
+                                        FileTreeNavigator(
+                                            files = cachedFiles,
+                                            selectedFileKey = null,
+                                            onSelectFile = { file -> onOpenFileInEditor(activeRepo, file) },
+                                            headerTitle = "${activeRepo.fullName.substringAfterLast('/')} Tree"
+                                        )
                                     }
                                 }
                             }
