@@ -1,0 +1,6 @@
+{
+  "name": "Kestrel",
+  "description": "Next-generation AI-native Android code forge with Stacked Diffs, AST diffing, CDC binary & 3D asset versioning, multi-agent Gemini MCP workspace, and local-first cloud sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

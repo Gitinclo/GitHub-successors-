@@ -1,0 +1,306 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- HARDENED GLOBAL HELPERS ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidStringList(listVal, maxItems) {
+      return listVal is list && listVal.size() <= maxItems && (listVal.size() == 0 || listVal[0] is string);
+    }
+
+    // --- ENTITY VALIDATION BLUEPRINTS ---
+    function isValidRepository(data) {
+      return data.userId is string && data.userId == request.auth.uid && data.userId.size() <= 128 &&
+             data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 160 &&
+             data.description is string && data.description.size() <= 1000 &&
+             data.defaultBranch is string && data.defaultBranch.size() >= 1 && data.defaultBranch.size() <= 80 &&
+             data.language is string && data.language.size() <= 60 &&
+             data.sourceType in ['KESTREL_NATIVE', 'GITHUB_PUBLIC', 'FORGEJO_FEDERATED'] &&
+             data.remoteUrl is string && data.remoteUrl.size() <= 500 &&
+             data.starsCount is int && data.starsCount >= 0 && data.starsCount <= 10000000 &&
+             data.symbolCount is int && data.symbolCount >= 0 && data.symbolCount <= 1000000 &&
+             data.mcpEnabled is bool &&
+             data.previewEnabled is bool &&
+             data.vaultEnabled is bool &&
+             isValidOptionalString(data, 'ownerAvatarUrl', 500);
+    }
+
+    function isValidStackedDiff(data) {
+      return data.userId is string && data.userId == request.auth.uid && data.userId.size() <= 128 &&
+             data.repoId is string && isValidId(data.repoId) &&
+             data.stackId is string && isValidId(data.stackId) &&
+             isValidOptionalString(data, 'parentDiffId', 128) &&
+             data.stackOrder is int && data.stackOrder >= 0 && data.stackOrder <= 100 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             data.summary is string && data.summary.size() <= 2000 &&
+             data.layerTag in ['DATA_MODEL', 'API_LAYER', 'UI_LAYER', 'INFRA', 'SECURITY'] &&
+             data.branchName is string && data.branchName.size() >= 1 && data.branchName.size() <= 120 &&
+             data.status in ['DRAFT', 'IN_REVIEW', 'REBASING', 'READY', 'MERGED'] &&
+             data.rawPatch is string && data.rawPatch.size() <= 30000 &&
+             data.additions is int && data.additions >= 0 && data.additions <= 100000 &&
+             data.deletions is int && data.deletions >= 0 && data.deletions <= 100000 &&
+             data.previewStatus in ['IDLE', 'BOOTING', 'LIVE', 'FAILED'] &&
+             isValidOptionalString(data, 'previewUrl', 500) &&
+             data.previewBootMs is int && data.previewBootMs >= 0 && data.previewBootMs <= 60000 &&
+             isValidOptionalString(data, 'aiReviewSummary', 4000);
+    }
+
+    function isValidAssetEntry(data) {
+      return data.userId is string && data.userId == request.auth.uid && data.userId.size() <= 128 &&
+             data.repoId is string && isValidId(data.repoId) &&
+             data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200 &&
+             data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 120 &&
+             data.assetKind in ['MESH_3D', 'IMAGE', 'BINARY'] &&
+             data.totalBytes is int && data.totalBytes >= 0 && data.totalBytes <= 2147483647 &&
+             data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 100000 &&
+             data.uniqueChunkCount is int && data.uniqueChunkCount >= 0 && data.uniqueChunkCount <= 100000 &&
+             data.dedupSavedBytes is int && data.dedupSavedBytes >= 0 && data.dedupSavedBytes <= 2147483647 &&
+             data.versionNumber is int && data.versionNumber >= 1 && data.versionNumber <= 10000 &&
+             data.rootSha256 is string && data.rootSha256.size() >= 8 && data.rootSha256.size() <= 128 &&
+             isValidStringList(data.chunkHashes, 32) &&
+             data.locked is bool &&
+             isValidOptionalString(data, 'lockedByName', 100) &&
+             isValidOptionalString(data, 'localUri', 500) &&
+             isValidOptionalString(data, 'aiInspection', 4000);
+    }
+
+    function isValidAgentThread(data) {
+      return data.userId is string && data.userId == request.auth.uid && data.userId.size() <= 128 &&
+             data.repoId is string && isValidId(data.repoId) &&
+             data.persona in ['ARCHITECT', 'AST_REVIEWER', 'MCP_AGENT', 'SECURITY_AUDITOR'] &&
+             data.prompt is string && data.prompt.size() >= 1 && data.prompt.size() <= 4000 &&
+             data.responseText is string && data.responseText.size() <= 20000 &&
+             isValidStringList(data.mcpToolsUsed, 20) &&
+             isValidOptionalString(data, 'linkedDiffId', 128);
+    }
+
+    function isValidFederatedRemote(data) {
+      return data.userId is string && data.userId == request.auth.uid && data.userId.size() <= 128 &&
+             data.label is string && data.label.size() >= 1 && data.label.size() <= 100 &&
+             data.instanceUrl is string && data.instanceUrl.size() >= 1 && data.instanceUrl.size() <= 500 &&
+             data.protocol in ['GITHUB_REST', 'FORGEJO_API', 'KESTREL_MESH'] &&
+             data.status in ['CONNECTED', 'DEGRADED', 'OFFLINE'] &&
+             data.latencyMs is int && data.latencyMs >= 0 && data.latencyMs <= 60000;
+    }
+
+    // --- USER-SCOPED WORKSPACE SUBCOLLECTIONS ---
+    match /users/{userId} {
+      match /repositories/{repoId} {
+        allow list: if isOwner(userId);
+        allow get, delete: if isOwner(userId) && isValidId(repoId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(repoId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'fullName', 'description', 'defaultBranch', 'language',
+                           'sourceType', 'remoteUrl', 'starsCount', 'symbolCount',
+                           'mcpEnabled', 'previewEnabled', 'vaultEnabled', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'fullName', 'description', 'defaultBranch', 'language',
+                           'sourceType', 'remoteUrl', 'ownerAvatarUrl', 'starsCount', 'symbolCount',
+                           'mcpEnabled', 'previewEnabled', 'vaultEnabled', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         isValidRepository(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(repoId) &&
+                         isValidRepository(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) && (
+                           // Action: Sync / Metadata refresh
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'description', 'defaultBranch', 'language', 'starsCount',
+                             'symbolCount', 'ownerAvatarUrl', 'updatedAt'
+                           ]) ||
+                           // Action: Progressive workspace module toggles
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'mcpEnabled', 'previewEnabled', 'vaultEnabled', 'updatedAt'
+                           ])
+                         );
+      }
+
+      match /stackedDiffs/{diffId} {
+        allow list: if isOwner(userId);
+        allow get, delete: if isOwner(userId) && isValidId(diffId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(diffId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'repoId', 'stackId', 'stackOrder', 'title', 'summary',
+                           'layerTag', 'branchName', 'status', 'rawPatch', 'additions', 'deletions',
+                           'previewStatus', 'previewBootMs', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'repoId', 'stackId', 'parentDiffId', 'stackOrder', 'title',
+                           'summary', 'layerTag', 'branchName', 'status', 'rawPatch', 'additions',
+                           'deletions', 'previewStatus', 'previewUrl', 'previewBootMs',
+                           'aiReviewSummary', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         isValidStackedDiff(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(diffId) &&
+                         isValidStackedDiff(incoming()) &&
+                         existing().status != 'MERGED' &&
+                         incoming().userId == existing().userId &&
+                         incoming().repoId == existing().repoId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) && (
+                           // Action: Edit diff patch and summary
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'title', 'summary', 'layerTag', 'rawPatch', 'additions', 'deletions', 'updatedAt'
+                           ]) ||
+                           // Action: Cascading rebase or bottom-up merge state transition
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'parentDiffId', 'stackOrder', 'status', 'updatedAt'
+                           ]) ||
+                           // Action: Ephemeral preview orchestration & AI review summary
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'previewStatus', 'previewUrl', 'previewBootMs', 'aiReviewSummary', 'updatedAt'
+                           ])
+                         );
+      }
+
+      match /assetEntries/{assetId} {
+        allow list: if isOwner(userId);
+        allow get, delete: if isOwner(userId) && isValidId(assetId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(assetId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'repoId', 'fileName', 'mimeType', 'assetKind', 'totalBytes',
+                           'chunkCount', 'uniqueChunkCount', 'dedupSavedBytes', 'versionNumber',
+                           'rootSha256', 'chunkHashes', 'locked', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'repoId', 'fileName', 'mimeType', 'assetKind', 'totalBytes',
+                           'chunkCount', 'uniqueChunkCount', 'dedupSavedBytes', 'versionNumber',
+                           'rootSha256', 'chunkHashes', 'locked', 'lockedByName', 'localUri',
+                           'aiInspection', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         isValidAssetEntry(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(assetId) &&
+                         isValidAssetEntry(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().repoId == existing().repoId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) && (
+                           // Action: Exclusive file lock toggle
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'locked', 'lockedByName', 'updatedAt'
+                           ]) ||
+                           // Action: New CDC chunked asset version
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'totalBytes', 'chunkCount', 'uniqueChunkCount', 'dedupSavedBytes',
+                             'versionNumber', 'rootSha256', 'chunkHashes', 'localUri', 'updatedAt'
+                           ]) ||
+                           // Action: Gemini multimodal inspection annotation
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'aiInspection', 'updatedAt'
+                           ])
+                         );
+      }
+
+      match /agentThreads/{threadId} {
+        allow list: if isOwner(userId);
+        allow get, delete: if isOwner(userId) && isValidId(threadId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(threadId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'repoId', 'persona', 'prompt', 'responseText',
+                           'mcpToolsUsed', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'repoId', 'persona', 'prompt', 'responseText',
+                           'mcpToolsUsed', 'linkedDiffId', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         isValidAgentThread(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(threadId) &&
+                         isValidAgentThread(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().repoId == existing().repoId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'responseText', 'mcpToolsUsed', 'linkedDiffId', 'updatedAt'
+                         ]);
+      }
+
+      match /federatedRemotes/{remoteId} {
+        allow list: if isOwner(userId);
+        allow get, delete: if isOwner(userId) && isValidId(remoteId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(remoteId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'label', 'instanceUrl', 'protocol', 'status', 'latencyMs',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'label', 'instanceUrl', 'protocol', 'status', 'latencyMs',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         isValidFederatedRemote(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(remoteId) &&
+                         isValidFederatedRemote(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'label', 'instanceUrl', 'status', 'latencyMs', 'updatedAt'
+                         ]);
+      }
+    }
+  }
+}

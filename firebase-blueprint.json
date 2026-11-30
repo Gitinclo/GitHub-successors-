@@ -1,0 +1,153 @@
+{
+  "entities": {
+    "RepositoryDoc": {
+      "title": "RepositoryDoc",
+      "description": "A Kestrel-native, GitHub-imported, or federated repository synced in a developer workspace.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "fullName": { "type": "string", "description": "Repository full identifier (owner/name)." },
+        "description": { "type": "string", "description": "Repository summary." },
+        "defaultBranch": { "type": "string", "description": "Primary branch name." },
+        "language": { "type": "string", "description": "Primary programming language." },
+        "sourceType": { "type": "string", "enum": ["KESTREL_NATIVE", "GITHUB_PUBLIC", "FORGEJO_FEDERATED"] },
+        "remoteUrl": { "type": "string", "description": "Canonical remote URL." },
+        "ownerAvatarUrl": { "type": "string", "description": "Optional owner avatar image URL." },
+        "starsCount": { "type": "integer", "description": "Star or bookmark count." },
+        "symbolCount": { "type": "integer", "description": "Count of indexed AST/lexical symbols." },
+        "mcpEnabled": { "type": "boolean", "description": "Whether per-repo MCP endpoint module is active." },
+        "previewEnabled": { "type": "boolean", "description": "Whether ephemeral PR preview module is active." },
+        "vaultEnabled": { "type": "boolean", "description": "Whether binary/3D CDC asset vault module is active." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": [
+        "userId", "fullName", "description", "defaultBranch", "language",
+        "sourceType", "remoteUrl", "starsCount", "symbolCount",
+        "mcpEnabled", "previewEnabled", "vaultEnabled", "createdAt", "updatedAt"
+      ]
+    },
+    "StackedDiffDoc": {
+      "title": "StackedDiffDoc",
+      "description": "A dependent stacked code diff unit with AST patch payload and ephemeral preview metadata.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "repoId": { "type": "string" },
+        "stackId": { "type": "string" },
+        "parentDiffId": { "type": "string" },
+        "stackOrder": { "type": "integer" },
+        "title": { "type": "string" },
+        "summary": { "type": "string" },
+        "layerTag": { "type": "string", "enum": ["DATA_MODEL", "API_LAYER", "UI_LAYER", "INFRA", "SECURITY"] },
+        "branchName": { "type": "string" },
+        "status": { "type": "string", "enum": ["DRAFT", "IN_REVIEW", "REBASING", "READY", "MERGED"] },
+        "rawPatch": { "type": "string" },
+        "additions": { "type": "integer" },
+        "deletions": { "type": "integer" },
+        "previewStatus": { "type": "string", "enum": ["IDLE", "BOOTING", "LIVE", "FAILED"] },
+        "previewUrl": { "type": "string" },
+        "previewBootMs": { "type": "integer" },
+        "aiReviewSummary": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": [
+        "userId", "repoId", "stackId", "stackOrder", "title", "summary",
+        "layerTag", "branchName", "status", "rawPatch", "additions", "deletions",
+        "previewStatus", "previewBootMs", "createdAt", "updatedAt"
+      ]
+    },
+    "AssetEntryDoc": {
+      "title": "AssetEntryDoc",
+      "description": "Content-Defined Chunked (CDC) binary or 3D asset manifest with exclusive file lock state.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "repoId": { "type": "string" },
+        "fileName": { "type": "string" },
+        "mimeType": { "type": "string" },
+        "assetKind": { "type": "string", "enum": ["MESH_3D", "IMAGE", "BINARY"] },
+        "totalBytes": { "type": "integer" },
+        "chunkCount": { "type": "integer" },
+        "uniqueChunkCount": { "type": "integer" },
+        "dedupSavedBytes": { "type": "integer" },
+        "versionNumber": { "type": "integer" },
+        "rootSha256": { "type": "string" },
+        "chunkHashes": { "type": "array", "description": "Bounded list of SHA-256 chunk hashes (max 32)." },
+        "locked": { "type": "boolean" },
+        "lockedByName": { "type": "string" },
+        "localUri": { "type": "string" },
+        "aiInspection": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": [
+        "userId", "repoId", "fileName", "mimeType", "assetKind", "totalBytes",
+        "chunkCount", "uniqueChunkCount", "dedupSavedBytes", "versionNumber",
+        "rootSha256", "chunkHashes", "locked", "createdAt", "updatedAt"
+      ]
+    },
+    "AgentThreadDoc": {
+      "title": "AgentThreadDoc",
+      "description": "Multi-agent Gemini & MCP workspace execution record.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "repoId": { "type": "string" },
+        "persona": { "type": "string", "enum": ["ARCHITECT", "AST_REVIEWER", "MCP_AGENT", "SECURITY_AUDITOR"] },
+        "prompt": { "type": "string" },
+        "responseText": { "type": "string" },
+        "mcpToolsUsed": { "type": "array", "description": "Bounded list of MCP tools executed (max 20)." },
+        "linkedDiffId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": [
+        "userId", "repoId", "persona", "prompt", "responseText",
+        "mcpToolsUsed", "createdAt", "updatedAt"
+      ]
+    },
+    "FederatedRemoteDoc": {
+      "title": "FederatedRemoteDoc",
+      "description": "Federated forge peer or external Git API remote endpoint.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "label": { "type": "string" },
+        "instanceUrl": { "type": "string" },
+        "protocol": { "type": "string", "enum": ["GITHUB_REST", "FORGEJO_API", "KESTREL_MESH"] },
+        "status": { "type": "string", "enum": ["CONNECTED", "DEGRADED", "OFFLINE"] },
+        "latencyMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()." }
+      },
+      "required": [
+        "userId", "label", "instanceUrl", "protocol", "status", "latencyMs",
+        "createdAt", "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/repositories/{repoId}": {
+      "schema": { "$ref": "#/entities/RepositoryDoc" },
+      "description": "User-owned Kestrel repositories and imported public GitHub/Forgejo repositories."
+    },
+    "/users/{userId}/stackedDiffs/{diffId}": {
+      "schema": { "$ref": "#/entities/StackedDiffDoc" },
+      "description": "User-owned stacked diffs with dependency chains, AST patches, and preview states."
+    },
+    "/users/{userId}/assetEntries/{assetId}": {
+      "schema": { "$ref": "#/entities/AssetEntryDoc" },
+      "description": "User-owned CDC binary and 3D asset manifests with file locking state."
+    },
+    "/users/{userId}/agentThreads/{threadId}": {
+      "schema": { "$ref": "#/entities/AgentThreadDoc" },
+      "description": "User-owned multi-agent Gemini and MCP tool execution logs."
+    },
+    "/users/{userId}/federatedRemotes/{remoteId}": {
+      "schema": { "$ref": "#/entities/FederatedRemoteDoc" },
+      "description": "User-owned federated forge remotes and sync telemetry."
+    }
+  }
+}
