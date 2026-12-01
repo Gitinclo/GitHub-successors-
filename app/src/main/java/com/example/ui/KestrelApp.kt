@@ -112,10 +112,23 @@ fun KestrelApp(
     val isLoadingFile by viewModel.isLoadingFile.collectAsStateWithLifecycle()
     val editorAiState by viewModel.editorAiAssistState.collectAsStateWithLifecycle()
     val consoleLogs by viewModel.consoleLogs.collectAsStateWithLifecycle()
+    val cdcAssetVersions by viewModel.cdcAssetVersions.collectAsStateWithLifecycle()
+    val cdcLocalStats by viewModel.cdcLocalStats.collectAsStateWithLifecycle()
+    val agentMemories by viewModel.agentMemories.collectAsStateWithLifecycle()
+    val mcpTools by viewModel.mcpTools.collectAsStateWithLifecycle()
+    val lastMcpProbe by viewModel.lastMcpProbe.collectAsStateWithLifecycle()
+    val gitSyncState by viewModel.gitSyncState.collectAsStateWithLifecycle()
 
     val repos = (reposState as? CloudDataState.Success)?.data.orEmpty()
     val activeRepo = remember(repos, prefs.selectedRepoId) {
         repos.firstOrNull { it.id == prefs.selectedRepoId } ?: repos.firstOrNull()
+    }
+
+    LaunchedEffect(activeRepo?.id) {
+        val id = activeRepo?.id.orEmpty()
+        if (id.isNotBlank()) {
+            viewModel.refreshGitStatusForRepo(id)
+        }
     }
 
     val navigationManager = rememberNavigationManager()
@@ -373,12 +386,24 @@ fun KestrelApp(
                                 indexedSymbols = indexedSymbols,
                                 isLoadingFile = isLoadingFile,
                                 githubState = githubState,
+                                gitSyncState = gitSyncState,
                                 onSelectRepo = { viewModel.selectRepository(it) },
                                 onCreateNativeRepo = { name, desc, lang, branch ->
                                     viewModel.createNativeRepository(name, desc, lang, branch)
                                 },
                                 onSearchGitHub = { viewModel.searchPublicGitHubRepos(it) },
                                 onImportGitHubRepo = { viewModel.importPublicGitHubRepo(it) },
+                                onCloneGitRemote = { url, branch, user, token ->
+                                    viewModel.cloneGitRemoteRepo(url, branch, user, token)
+                                },
+                                onInitLocalGit = { viewModel.initLocalGitForActiveRepo() },
+                                onPullGitRemote = { viewModel.pullActiveGitRepo() },
+                                onCommitAndPushGit = { msg, remoteUrl, user, token, push ->
+                                    viewModel.commitAndPushActiveGitRepo(msg, remoteUrl, user, token, push)
+                                },
+                                onCheckoutGitBranch = { branch, createNew ->
+                                    viewModel.checkoutActiveGitBranch(branch, createNew)
+                                },
                                 onOpenFileInEditor = { repo, file ->
                                     viewModel.openCachedOrRemoteFile(repo, file) { ready ->
                                         navigationManager.openCodeEditor(ready.fileKey)
@@ -415,6 +440,10 @@ fun KestrelApp(
                                 selectedFileFromVm = selectedFile,
                                 isLoadingFile = isLoadingFile,
                                 editorAiState = editorAiState,
+                                mcpTools = mcpTools,
+                                lastMcpProbe = lastMcpProbe,
+                                agentMemories = agentMemories,
+                                gitSyncState = gitSyncState,
                                 onRequestOpenFile = { repo, file ->
                                     viewModel.openCachedOrRemoteFile(repo, file)
                                 },
@@ -427,6 +456,14 @@ fun KestrelApp(
                                 onScaffoldPhase1 = { repoId, onDone ->
                                     viewModel.scaffoldPhase1MonorepoFiles(repoId, onDone)
                                 },
+                                onScaffoldDocsSuite = { repoId, categories, onDone ->
+                                    viewModel.scaffoldRepoDocsSuite(repoId, categories, onDone)
+                                },
+                                onInitLocalGit = { viewModel.initLocalGitForActiveRepo() },
+                                onPullGitRemote = { viewModel.pullActiveGitRepo() },
+                                onCommitAndPushGit = { msg, remoteUrl, user, token, push ->
+                                    viewModel.commitAndPushActiveGitRepo(msg, remoteUrl, user, token, push)
+                                },
                                 onCommitAsStackedDiff = { repoId, path, before, after, title, layer, onCommitted ->
                                     viewModel.commitEditorFileAsStackedDiff(
                                         repoId = repoId,
@@ -438,10 +475,26 @@ fun KestrelApp(
                                         onCommitted = onCommitted
                                     )
                                 },
-                                onRunAiAssist = { path, code, instruction ->
-                                    viewModel.runEditorAiAssist(path, code, instruction)
+                                onRunAiAssist = { path, code, baseline, persona, multiAgent, instruction ->
+                                    viewModel.runEditorAiAssist(
+                                        filePath = path,
+                                        codeContent = code,
+                                        instruction = instruction,
+                                        baselineContent = baseline,
+                                        persona = persona,
+                                        multiAgentPipeline = multiAgent
+                                    )
                                 },
                                 onClearAiAssist = { viewModel.clearEditorAiAssist() },
+                                onToggleMcpTool = { viewModel.toggleMcpTool(it) },
+                                onProbeMcpTool = { uri, path, content, baseline ->
+                                    viewModel.probeMcpTool(uri, path, content, baseline)
+                                },
+                                onSaveAgentMemory = { title, content, memType, fileCtx ->
+                                    viewModel.saveAgentMemory(title, content, memType, fileCtx)
+                                },
+                                onTogglePinMemory = { viewModel.toggleAgentMemoryPin(it) },
+                                onDeleteMemory = { viewModel.deleteAgentMemory(it) },
                                 onOpenDiffViewer = { diffId -> navigationManager.openDiffViewer(diffId) },
                                 onNavigateToRepos = { navigationManager.openRepos() }
                             )
@@ -521,9 +574,21 @@ fun KestrelApp(
                                 activePersona = activePersona,
                                 aiStreamState = aiStreamState,
                                 threadsState = threadsState,
+                                mcpTools = mcpTools,
+                                lastMcpProbe = lastMcpProbe,
+                                agentMemories = agentMemories,
                                 onSelectPersona = { viewModel.selectAgentPersona(it) },
-                                onRunPrompt = { prompt, propose -> viewModel.runMultiAgentPrompt(prompt, propose) },
-                                onCommitProposal = { viewModel.commitAgentDiffProposal(it) }
+                                onRunPrompt = { prompt, propose, multiAgent ->
+                                    viewModel.runMultiAgentPrompt(prompt, propose, multiAgent)
+                                },
+                                onCommitProposal = { viewModel.commitAgentDiffProposal(it) },
+                                onToggleMcpTool = { viewModel.toggleMcpTool(it) },
+                                onProbeMcpTool = { viewModel.probeMcpTool(it) },
+                                onSaveMemory = { title, content, memType ->
+                                    viewModel.saveAgentMemory(title, content, memType)
+                                },
+                                onTogglePinMemory = { viewModel.toggleAgentMemoryPin(it) },
+                                onDeleteMemory = { viewModel.deleteAgentMemory(it) }
                             )
                         }
 
@@ -532,8 +597,12 @@ fun KestrelApp(
                                 assetsState = assetsState,
                                 activeRepo = activeRepo,
                                 vaultState = vaultState,
+                                cdcLocalStats = cdcLocalStats,
+                                cdcAssetVersions = cdcAssetVersions,
                                 onIngestUri = { viewModel.ingestAssetFromUri(it) },
                                 onGenerate3DMesh = { viewModel.generateAndChunk3DMeshAsset(it) },
+                                onCreateIncrementalMeshVersion = { viewModel.createIncremental3DMeshVersion(it) },
+                                onVerifyLocalCdcVersion = { viewModel.verifyLocalCdcVersion(it) },
                                 onPreviewMesh = { viewModel.previewMeshForAsset(it) },
                                 onToggleLock = { viewModel.toggleAssetLock(it) },
                                 onRunAiInspection = { viewModel.runAiAssetInspection(it) },

@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -46,15 +47,19 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.data.ai.McpToolDescriptor
+import com.example.data.ai.McpToolTrace
 import com.example.data.ai.ProposedStackedDiff
 import com.example.data.cloud.AgentPersona
 import com.example.data.cloud.AgentThreadDoc
 import com.example.data.cloud.RepositoryDoc
+import com.example.data.local.AgentMemoryEntity
+import com.example.ui.components.AgentMemoryRowCard
+import com.example.ui.components.McpToolDiscoveryRow
 import com.example.ui.components.McpTraceCard
 import com.example.ui.components.ObsidianCard
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.TelemetryPill
-import com.example.ui.theme.CodeTextStyle
 import com.example.ui.theme.LocalKestrelColors
 import com.example.viewmodel.AiStreamState
 import com.example.viewmodel.CloudDataState
@@ -67,14 +72,26 @@ fun AgentsMcpScreen(
     activePersona: AgentPersona,
     aiStreamState: AiStreamState,
     threadsState: CloudDataState<List<AgentThreadDoc>>,
+    mcpTools: List<McpToolDescriptor>,
+    lastMcpProbe: McpToolTrace?,
+    agentMemories: List<AgentMemoryEntity>,
     onSelectPersona: (AgentPersona) -> Unit,
-    onRunPrompt: (prompt: String, generateDiffProposal: Boolean) -> Unit,
-    onCommitProposal: (ProposedStackedDiff) -> Unit
+    onRunPrompt: (prompt: String, generateDiffProposal: Boolean, multiAgentPipeline: Boolean) -> Unit,
+    onCommitProposal: (ProposedStackedDiff) -> Unit,
+    onToggleMcpTool: (String) -> Unit,
+    onProbeMcpTool: (String) -> Unit,
+    onSaveMemory: (title: String, content: String, memoryType: String) -> Unit,
+    onTogglePinMemory: (AgentMemoryEntity) -> Unit,
+    onDeleteMemory: (Long) -> Unit
 ) {
     val kestrel = LocalKestrelColors.current
     var promptText by remember { mutableStateOf("") }
     var generateProposal by remember { mutableStateOf(false) }
+    var multiAgentPipeline by remember { mutableStateOf(false) }
     var showMcpManifest by remember { mutableStateOf(false) }
+    var showMemoryVault by remember { mutableStateOf(false) }
+    var newMemoryTitle by remember { mutableStateOf("") }
+    var newMemoryContent by remember { mutableStateOf("") }
 
     val quickPrompts = listOf(
         "Map the architecture boundaries and suggest a 3-layer diff stack",
@@ -99,8 +116,9 @@ fun AgentsMcpScreen(
             )
         }
 
-        // Per-Repo MCP Endpoint Inspector
+        // Per-Repo MCP Tool Discovery & Live Probing Registry
         item {
+            val enabledToolCount = remember(mcpTools) { mcpTools.count { it.enabled } }
             ObsidianCard(
                 modifier = Modifier.fillMaxWidth(),
                 borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
@@ -127,12 +145,12 @@ fun AgentsMcpScreen(
                             )
                             Column {
                                 Text(
-                                    text = "MCP ENDPOINT • ${activeRepo?.fullName ?: "workspace"}",
+                                    text = "MCP TOOL REGISTRY • ${activeRepo?.fullName ?: "workspace"}",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.primary
                                 )
                                 Text(
-                                    text = "$symbolCount symbols • $cachedFileCount cached files exposed",
+                                    text = "$enabledToolCount/${mcpTools.size} active tools • $symbolCount symbols • $cachedFileCount files",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = kestrel.textMuted
                                 )
@@ -144,35 +162,132 @@ fun AgentsMcpScreen(
                         ) {
                             Icon(
                                 imageVector = if (showMcpManifest) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                contentDescription = "Toggle MCP Manifest",
+                                contentDescription = "Toggle MCP Tool Discovery",
                                 tint = MaterialTheme.colorScheme.onSurface
                             )
                         }
                     }
 
                     AnimatedVisibility(visible = showMcpManifest) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(kestrel.surfaceDeep)
-                                .border(1.dp, kestrel.borderSubtle, RoundedCornerShape(8.dp))
-                                .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (lastMcpProbe != null) {
+                                McpTraceCard(trace = lastMcpProbe)
+                            }
+                            mcpTools.forEach { tool ->
+                                McpToolDiscoveryRow(
+                                    tool = tool,
+                                    onToggle = { onToggleMcpTool(tool.uri) },
+                                    onProbe = { onProbeMcpTool(tool.uri) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Persistent Agent Memory Vault (Room-backed)
+        item {
+            ObsidianCard(
+                modifier = Modifier.fillMaxWidth(),
+                borderColor = kestrel.amber.copy(alpha = 0.4f)
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Text(
-                                text = "Streamable HTTP MCP Spec v2026.1",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = kestrel.amber
+                            Icon(
+                                Icons.Rounded.Memory,
+                                contentDescription = null,
+                                tint = kestrel.amber,
+                                modifier = Modifier.size(18.dp)
                             )
-                            Text(
-                                text = """• tool: mcp://search_symbols (Room AST index)
-• tool: mcp://inspect_stack (Firestore diff chain)
-• tool: mcp://check_binary_locks (CDC vault lock table)
-• resource: kestrel://${activeRepo?.fullName ?: "local"}/tree""",
-                                style = CodeTextStyle,
-                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f)
+                            Column {
+                                Text(
+                                    text = "PERSISTENT AGENT MEMORY (ROOM)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = kestrel.amber
+                                )
+                                Text(
+                                    text = "${agentMemories.size} persisted rule(s) • ${agentMemories.count { it.pinned }} pinned into prompts",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = kestrel.textMuted
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = { showMemoryVault = !showMemoryVault },
+                            modifier = Modifier.testTag("toggle_agent_memory_vault_button")
+                        ) {
+                            Icon(
+                                imageVector = if (showMemoryVault) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = "Toggle Agent Memory Vault",
+                                tint = MaterialTheme.colorScheme.onSurface
                             )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = showMemoryVault) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = newMemoryTitle,
+                                onValueChange = { newMemoryTitle = it },
+                                label = { Text("Memory Title (e.g. RLS Tenant Invariant)") },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("agents_memory_title_input")
+                            )
+                            OutlinedTextField(
+                                value = newMemoryContent,
+                                onValueChange = { newMemoryContent = it },
+                                label = { Text("Architecture Rule / Constraint to Persist") },
+                                minLines = 2,
+                                maxLines = 3,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("agents_memory_content_input")
+                            )
+                            Button(
+                                onClick = {
+                                    if (newMemoryTitle.isNotBlank() && newMemoryContent.isNotBlank()) {
+                                        onSaveMemory(newMemoryTitle.trim(), newMemoryContent.trim(), "ARCHITECTURE")
+                                        newMemoryTitle = ""
+                                        newMemoryContent = ""
+                                    }
+                                },
+                                enabled = newMemoryTitle.isNotBlank() && newMemoryContent.isNotBlank(),
+                                modifier = Modifier.testTag("agents_save_memory_button")
+                            ) {
+                                Icon(Icons.Rounded.Memory, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Persist Memory to Room")
+                            }
+                            if (agentMemories.isEmpty()) {
+                                Text(
+                                    text = "No agent memories recorded yet. Every multi-agent run also saves distilled findings automatically.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = kestrel.textMuted
+                                )
+                            } else {
+                                agentMemories.take(8).forEach { mem ->
+                                    AgentMemoryRowCard(
+                                        memory = mem,
+                                        onTogglePin = { onTogglePinMemory(mem) },
+                                        onDelete = { onDeleteMemory(mem.id) }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -237,6 +352,22 @@ fun AgentsMcpScreen(
                     }
 
                     Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Checkbox(
+                            checked = multiAgentPipeline,
+                            onCheckedChange = { multiAgentPipeline = it },
+                            modifier = Modifier.testTag("multi_agent_pipeline_checkbox")
+                        )
+                        Text(
+                            text = "Multi-Agent Handoff Pipeline (Architect → Reviewer → Security)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
@@ -260,7 +391,7 @@ fun AgentsMcpScreen(
                             onClick = {
                                 val text = promptText
                                 promptText = ""
-                                onRunPrompt(text, generateProposal)
+                                onRunPrompt(text, generateProposal, multiAgentPipeline)
                             },
                             enabled = promptText.isNotBlank() && !isRunning,
                             modifier = Modifier.testTag("send_agent_prompt_button")
@@ -275,7 +406,7 @@ fun AgentsMcpScreen(
                                 Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(16.dp))
                             }
                             Spacer(Modifier.width(6.dp))
-                            Text("Run")
+                            Text(if (multiAgentPipeline) "Coordinate" else "Run")
                         }
                     }
                 }
@@ -309,7 +440,7 @@ fun AgentsMcpScreen(
             is AiStreamState.Streaming -> {
                 item {
                     AgentOutputCard(
-                        title = "${activePersona.label} • Streaming Live",
+                        title = if (multiAgentPipeline) "Multi-Agent Pipeline • Streaming Live" else "${activePersona.label} • Streaming Live",
                         text = aiStreamState.text,
                         traces = aiStreamState.traces,
                         proposal = null,
@@ -320,7 +451,7 @@ fun AgentsMcpScreen(
             is AiStreamState.Completed -> {
                 item {
                     AgentOutputCard(
-                        title = "${activePersona.label} • Completed",
+                        title = if (multiAgentPipeline) "Multi-Agent Pipeline • Completed" else "${activePersona.label} • Completed",
                         text = aiStreamState.text,
                         traces = aiStreamState.traces,
                         proposal = aiStreamState.proposal,

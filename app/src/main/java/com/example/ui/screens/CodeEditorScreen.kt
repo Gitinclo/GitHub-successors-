@@ -20,25 +20,25 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Commit
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.LibraryBooks
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -53,22 +53,31 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.core.AstDiffEngine
+import com.example.core.CodeFoldingEngine
+import com.example.core.RepoDocCategory
+import com.example.core.RepoDocsBlueprint
 import com.example.core.SymbolIndexer
+import com.example.data.ai.McpToolDescriptor
+import com.example.data.ai.McpToolTrace
+import com.example.data.cloud.AgentPersona
 import com.example.data.cloud.RepositoryDoc
+import com.example.data.local.AgentMemoryEntity
 import com.example.data.local.CachedFileEntity
 import com.example.ui.components.AstDiffVisualTree
+import com.example.ui.components.CodeFoldingControlBar
 import com.example.ui.components.EmptyWorkspaceCard
 import com.example.ui.components.FileTreeNavigator
-import com.example.ui.components.ObsidianCard
+import com.example.ui.components.FoldableCodeViewport
+import com.example.ui.components.GitCommitPushDialog
+import com.example.ui.components.McpEditorWorkspacePanel
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.TelemetryPill
-import com.example.ui.theme.CodeTextStyle
 import com.example.ui.theme.LocalKestrelColors
 import com.example.viewmodel.EditorAiAssistState
+import com.example.viewmodel.GitSyncUiState
 import java.security.MessageDigest
 
 @Composable
@@ -79,10 +88,18 @@ fun CodeEditorScreen(
     selectedFileFromVm: CachedFileEntity?,
     isLoadingFile: Boolean,
     editorAiState: EditorAiAssistState,
+    mcpTools: List<McpToolDescriptor>,
+    lastMcpProbe: McpToolTrace?,
+    agentMemories: List<AgentMemoryEntity>,
+    gitSyncState: GitSyncUiState,
     onRequestOpenFile: (RepositoryDoc, CachedFileEntity) -> Unit,
     onSaveFile: (repoId: String, filePath: String, newContent: String) -> Unit,
     onCreateNewFile: (repoId: String, filePath: String, initialContent: String, onCreated: (CachedFileEntity) -> Unit) -> Unit,
     onScaffoldPhase1: (repoId: String, onDone: (String) -> Unit) -> Unit,
+    onScaffoldDocsSuite: (repoId: String, categories: Set<RepoDocCategory>, onDone: (String) -> Unit) -> Unit,
+    onInitLocalGit: () -> Unit,
+    onPullGitRemote: () -> Unit,
+    onCommitAndPushGit: (message: String, remoteUrlOverride: String, username: String, token: String, pushToRemote: Boolean) -> Unit,
     onCommitAsStackedDiff: (
         repoId: String,
         filePath: String,
@@ -92,8 +109,20 @@ fun CodeEditorScreen(
         layerTag: String,
         onCommitted: (String) -> Unit
     ) -> Unit,
-    onRunAiAssist: (filePath: String, codeContent: String, instruction: String) -> Unit,
+    onRunAiAssist: (
+        filePath: String,
+        codeContent: String,
+        baselineContent: String,
+        persona: AgentPersona,
+        multiAgentPipeline: Boolean,
+        instruction: String
+    ) -> Unit,
     onClearAiAssist: () -> Unit,
+    onToggleMcpTool: (String) -> Unit,
+    onProbeMcpTool: (uri: String, filePath: String, content: String, baseline: String) -> Unit,
+    onSaveAgentMemory: (title: String, content: String, memoryType: String, fileContext: String) -> Unit,
+    onTogglePinMemory: (AgentMemoryEntity) -> Unit,
+    onDeleteMemory: (Long) -> Unit,
     onOpenDiffViewer: (String) -> Unit,
     onNavigateToRepos: () -> Unit
 ) {
@@ -132,6 +161,12 @@ fun CodeEditorScreen(
 
     val isDirty = bufferText != baselineContent
     val liveSymbols = remember(bufferText) { SymbolIndexer.extractSymbols(bufferText) }
+    val foldableRegions = remember(bufferText, activeFile?.language) {
+        CodeFoldingEngine.detectFoldableRegions(bufferText, activeFile?.language.orEmpty())
+    }
+    var collapsedFoldLines by remember(activeFile?.fileKey) { mutableStateOf<Set<Int>>(emptySet()) }
+    var isFoldViewportActive by remember(activeFile?.fileKey) { mutableStateOf(false) }
+
     val bufferShaShort = remember(bufferText) {
         val digest = MessageDigest.getInstance("SHA-256").digest(bufferText.toByteArray(Charsets.UTF_8))
         digest.take(6).joinToString("") { "%02x".format(it) }
@@ -140,9 +175,14 @@ fun CodeEditorScreen(
     var showFileTree by remember { mutableStateOf(false) }
     var showLiveAstDiff by remember { mutableStateOf(false) }
     var showNewFileDialog by remember { mutableStateOf(false) }
+    var showDocsSuiteDialog by remember { mutableStateOf(false) }
     var showCommitDialog by remember { mutableStateOf(false) }
+    var showGitPushDialog by remember { mutableStateOf(false) }
     var showAiPanel by remember { mutableStateOf(false) }
-    var aiPrompt by remember { mutableStateOf("") }
+
+    val activeGitStatus = gitSyncState.status?.takeIf { it.repoId == activeRepo?.id && it.isGitInitialized }
+    val gitModifiedSet = activeGitStatus?.let { it.modifiedPaths + it.stagedPaths }.orEmpty()
+    val gitUntrackedSet = activeGitStatus?.untrackedPaths.orEmpty()
 
     if (activeRepo == null) {
         Box(
@@ -185,7 +225,9 @@ fun CodeEditorScreen(
                                 onRequestOpenFile(activeRepo, file)
                             }
                         },
-                        headerTitle = "Workspace Tree"
+                        headerTitle = "Workspace Tree",
+                        gitModifiedPaths = gitModifiedSet,
+                        gitUntrackedPaths = gitUntrackedSet
                     )
                 }
             }
@@ -212,6 +254,15 @@ fun CodeEditorScreen(
                                     Spacer(Modifier.width(4.dp))
                                     Text(if (showFileTree) "Hide Tree" else "Files (${cachedFiles.size})")
                                 }
+                            }
+                            OutlinedButton(
+                                onClick = { showDocsSuiteDialog = true },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.testTag("editor_docs_suite_button")
+                            ) {
+                                Icon(Icons.Rounded.LibraryBooks, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Docs")
                             }
                             OutlinedButton(
                                 onClick = { showNewFileDialog = true },
@@ -245,7 +296,9 @@ fun CodeEditorScreen(
                                     onRequestOpenFile(activeRepo, file)
                                 }
                             },
-                            headerTitle = "Hierarchical Explorer"
+                            headerTitle = "Hierarchical Explorer",
+                            gitModifiedPaths = gitModifiedSet,
+                            gitUntrackedPaths = gitUntrackedSet
                         )
                     }
                 }
@@ -273,13 +326,23 @@ fun CodeEditorScreen(
                                     }
                                 }
                             )
-                            OutlinedButton(
-                                onClick = { showNewFileDialog = true },
-                                modifier = Modifier.testTag("editor_empty_new_file_button")
-                            ) {
-                                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Create Custom File")
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = { showDocsSuiteDialog = true },
+                                    modifier = Modifier.testTag("editor_empty_docs_suite_button")
+                                ) {
+                                    Icon(Icons.Rounded.LibraryBooks, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Docs Suite (${RepoDocsBlueprint.totalCatalogCount})")
+                                }
+                                OutlinedButton(
+                                    onClick = { showNewFileDialog = true },
+                                    modifier = Modifier.testTag("editor_empty_new_file_button")
+                                ) {
+                                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("New File")
+                                }
                             }
                         }
                     }
@@ -332,7 +395,43 @@ fun CodeEditorScreen(
                         }
                     }
 
-                    // Main viewport: either live Visual AST Diff comparator OR monospace code editor
+                    // Code Folding Controls Bar (classes, functions, blocks, markdown sections)
+                    AnimatedVisibility(visible = foldableRegions.isNotEmpty() && !showLiveAstDiff) {
+                        CodeFoldingControlBar(
+                            regions = foldableRegions,
+                            collapsedStartLines = collapsedFoldLines,
+                            isFoldViewportActive = isFoldViewportActive,
+                            onToggleFoldViewport = {
+                                if (isFoldViewportActive) {
+                                    collapsedFoldLines = emptySet()
+                                    isFoldViewportActive = false
+                                } else {
+                                    isFoldViewportActive = true
+                                }
+                            },
+                            onFoldAll = {
+                                collapsedFoldLines = foldableRegions.map { it.startLine }.toSet()
+                                isFoldViewportActive = true
+                            },
+                            onExpandAll = {
+                                collapsedFoldLines = emptySet()
+                            },
+                            onFoldByKind = { kind ->
+                                val matching = foldableRegions.filter { it.kind == kind }.map { it.startLine }.toSet()
+                                if (matching.isNotEmpty()) {
+                                    val allAlreadyCollapsed = matching.all { it in collapsedFoldLines }
+                                    collapsedFoldLines = if (allAlreadyCollapsed) {
+                                        collapsedFoldLines - matching
+                                    } else {
+                                        collapsedFoldLines + matching
+                                    }
+                                    isFoldViewportActive = collapsedFoldLines.isNotEmpty()
+                                }
+                            }
+                        )
+                    }
+
+                    // Main viewport: either live Visual AST Diff comparator OR Foldable Code Editor
                     if (showLiveAstDiff) {
                         val livePatch = remember(activeFile.path, baselineContent, bufferText) {
                             AstDiffEngine.buildUnifiedPatch(activeFile.path, baselineContent, bufferText)
@@ -350,10 +449,6 @@ fun CodeEditorScreen(
                             AstDiffVisualTree(analysis = liveAstAnalysis)
                         }
                     } else {
-                        val editorVerticalScroll = rememberScrollState()
-                        val editorHorizontalScroll = rememberScrollState()
-                        val lineCount = remember(bufferText) { bufferText.lines().size.coerceAtLeast(1) }
-
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -385,178 +480,64 @@ fun CodeEditorScreen(
                                     }
                                 }
                             } else {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .verticalScroll(editorVerticalScroll)
-                                        .padding(vertical = 10.dp)
-                                ) {
-                                    Column(
-                                        modifier = Modifier
-                                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.5f))
-                                            .padding(horizontal = 8.dp),
-                                        horizontalAlignment = Alignment.End
-                                    ) {
-                                        for (lineNo in 1..lineCount) {
-                                            Text(
-                                                text = lineNo.toString(),
-                                                style = CodeTextStyle,
-                                                color = kestrel.textDim
-                                            )
+                                FoldableCodeViewport(
+                                    bufferText = bufferText,
+                                    regions = foldableRegions,
+                                    collapsedStartLines = collapsedFoldLines,
+                                    isFoldViewportActive = isFoldViewportActive,
+                                    onBufferChange = { bufferText = it },
+                                    onToggleRegion = { startLine ->
+                                        val next = if (startLine in collapsedFoldLines) {
+                                            collapsedFoldLines - startLine
+                                        } else {
+                                            collapsedFoldLines + startLine
                                         }
+                                        collapsedFoldLines = next
+                                        if (next.isNotEmpty()) {
+                                            isFoldViewportActive = true
+                                        }
+                                    },
+                                    onSwitchToRawEdit = {
+                                        collapsedFoldLines = emptySet()
+                                        isFoldViewportActive = false
                                     }
-
-                                    BasicTextField(
-                                        value = bufferText,
-                                        onValueChange = { bufferText = it },
-                                        textStyle = CodeTextStyle.copy(color = MaterialTheme.colorScheme.onSurface),
-                                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .horizontalScroll(editorHorizontalScroll)
-                                            .padding(horizontal = 10.dp)
-                                            .testTag("code_editor_text_field")
-                                    )
-                                }
+                                )
                             }
                         }
                     }
 
-                    // Collapsible inline Gemini Plan / Refactor Assist panel
+                    // Embedded Multi-Agent Gemini MCP Workspace Manager panel
                     AnimatedVisibility(visible = showAiPanel) {
-                        ObsidianCard(
-                            modifier = Modifier.fillMaxWidth(),
-                            borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Rounded.AutoAwesome,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Text(
-                                            text = "Gemini 3.8 Flash • Inline Plan & Refactor",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                    }
-                                    IconButton(
-                                        onClick = {
-                                            showAiPanel = false
-                                            onClearAiAssist()
-                                        },
-                                        modifier = Modifier.size(32.dp)
-                                    ) {
-                                        Icon(Icons.Rounded.Close, contentDescription = "Close AI assist", modifier = Modifier.size(18.dp))
-                                    }
-                                }
-
-                                Row(
-                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    listOf(
-                                        "Plan a clean refactor",
-                                        "Audit edge cases & security",
-                                        "Suggest stacked diff split"
-                                    ).forEach { quick ->
-                                        FilterChip(
-                                            selected = false,
-                                            onClick = {
-                                                aiPrompt = quick
-                                                onRunAiAssist(activeFile.path, bufferText, quick)
-                                            },
-                                            label = { Text(quick) }
-                                        )
-                                    }
-                                }
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    OutlinedTextField(
-                                        value = aiPrompt,
-                                        onValueChange = { aiPrompt = it },
-                                        placeholder = { Text("Ask Gemini about ${activeFile.path.substringAfterLast('/')}...") },
-                                        singleLine = true,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .testTag("editor_ai_prompt_input")
-                                    )
-                                    Button(
-                                        onClick = {
-                                            if (aiPrompt.isNotBlank()) {
-                                                onRunAiAssist(activeFile.path, bufferText, aiPrompt)
-                                            }
-                                        },
-                                        enabled = aiPrompt.isNotBlank() && editorAiState !is EditorAiAssistState.Streaming,
-                                        modifier = Modifier.testTag("editor_ai_run_button")
-                                    ) {
-                                        Text("Run")
-                                    }
-                                }
-
-                                when (editorAiState) {
-                                    is EditorAiAssistState.Idle -> Unit
-                                    is EditorAiAssistState.Streaming -> {
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .heightIn(max = 160.dp)
-                                                .verticalScroll(rememberScrollState())
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(kestrel.surfaceDeep)
-                                                .padding(10.dp)
-                                        ) {
-                                            Text(
-                                                text = editorAiState.text,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurface
-                                            )
-                                        }
-                                    }
-                                    is EditorAiAssistState.Completed -> {
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .heightIn(max = 180.dp)
-                                                .verticalScroll(rememberScrollState())
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(kestrel.surfaceDeep)
-                                                .padding(10.dp)
-                                        ) {
-                                            Text(
-                                                text = editorAiState.text,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurface
-                                            )
-                                        }
-                                    }
-                                    is EditorAiAssistState.Error -> {
-                                        Text(
-                                            text = editorAiState.message,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = kestrel.crimson
-                                        )
-                                    }
-                                }
+                        McpEditorWorkspacePanel(
+                            filePath = activeFile.path,
+                            editorAiState = editorAiState,
+                            mcpTools = mcpTools,
+                            lastToolProbe = lastMcpProbe,
+                            agentMemories = agentMemories,
+                            onRunCoordinate = { persona, multiAgentPipeline, instruction ->
+                                onRunAiAssist(
+                                    activeFile.path,
+                                    bufferText,
+                                    baselineContent,
+                                    persona,
+                                    multiAgentPipeline,
+                                    instruction
+                                )
+                            },
+                            onToggleTool = onToggleMcpTool,
+                            onProbeTool = { uri ->
+                                onProbeMcpTool(uri, activeFile.path, bufferText, baselineContent)
+                            },
+                            onSaveMemory = { title, content, memType ->
+                                onSaveAgentMemory(title, content, memType, activeFile.path)
+                            },
+                            onTogglePinMemory = onTogglePinMemory,
+                            onDeleteMemory = onDeleteMemory,
+                            onClose = {
+                                showAiPanel = false
+                                onClearAiAssist()
                             }
-                        }
+                        )
                     }
 
                     // Primary editor action bar
@@ -610,13 +591,48 @@ fun CodeEditorScreen(
                             modifier = Modifier.testTag("editor_toggle_ai_button")
                         ) {
                             Icon(
-                                Icons.Rounded.AutoAwesome,
+                                Icons.Rounded.Hub,
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp),
                                 tint = kestrel.amber
                             )
                             Spacer(Modifier.width(4.dp))
-                            Text(if (showAiPanel) "Hide Gemini" else "Gemini Assist", color = kestrel.amber)
+                            Text(if (showAiPanel) "Hide MCP" else "MCP Agents", color = kestrel.amber)
+                        }
+
+                        if (activeGitStatus != null) {
+                            OutlinedButton(
+                                onClick = onPullGitRemote,
+                                enabled = !gitSyncState.isBusy,
+                                modifier = Modifier.testTag("editor_git_pull_button")
+                            ) {
+                                Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp), tint = kestrel.emerald)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Pull", color = kestrel.emerald)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    if (isDirty) {
+                                        onSaveFile(activeRepo.id, activeFile.path, bufferText)
+                                        baselineContent = bufferText
+                                    }
+                                    showGitPushDialog = true
+                                },
+                                enabled = !gitSyncState.isBusy,
+                                modifier = Modifier.testTag("editor_git_push_button")
+                            ) {
+                                Text("Git Push (${activeGitStatus.dirtyCount})", color = MaterialTheme.colorScheme.primary)
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = onInitLocalGit,
+                                enabled = !gitSyncState.isBusy,
+                                modifier = Modifier.testTag("editor_git_init_button")
+                            ) {
+                                Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Init .git")
+                            }
                         }
                     }
                 }
@@ -635,6 +651,20 @@ fun CodeEditorScreen(
                     showLiveAstDiff = false
                 }
                 showNewFileDialog = false
+            }
+        )
+    }
+
+    if (showDocsSuiteDialog) {
+        ScaffoldDocsSuiteDialog(
+            onDismiss = { showDocsSuiteDialog = false },
+            onScaffold = { selectedCategories ->
+                onScaffoldDocsSuite(activeRepo.id, selectedCategories) { firstKey ->
+                    activeFileKey = firstKey
+                    showFileTree = true
+                    showLiveAstDiff = false
+                }
+                showDocsSuiteDialog = false
             }
         )
     }
@@ -659,6 +689,19 @@ fun CodeEditorScreen(
                     }
                 }
                 showCommitDialog = false
+            }
+        )
+    }
+
+    if (showGitPushDialog) {
+        GitCommitPushDialog(
+            currentBranch = activeGitStatus?.currentBranch ?: activeRepo.defaultBranch,
+            existingRemoteUrl = activeGitStatus?.remoteUrl.orEmpty().ifBlank { activeRepo.remoteUrl },
+            dirtyCount = activeGitStatus?.dirtyCount ?: 0,
+            onDismiss = { showGitPushDialog = false },
+            onExecute = { msg, remoteUrl, user, token, push ->
+                onCommitAndPushGit(msg, remoteUrl, user, token, push)
+                showGitPushDialog = false
             }
         )
     }
@@ -719,6 +762,78 @@ func AcquireLease(repoID string, ref string) LockLease {
                 modifier = Modifier.testTag("confirm_new_file_button")
             ) {
                 Text("Create & Open")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+private fun ScaffoldDocsSuiteDialog(
+    onDismiss: () -> Unit,
+    onScaffold: (Set<RepoDocCategory>) -> Unit
+) {
+    val kestrel = LocalKestrelColors.current
+    var selected by remember { mutableStateOf(RepoDocCategory.entries.toSet()) }
+    val selectedFileCount = remember(selected) {
+        selected.sumOf { RepoDocsBlueprint.countFor(it) }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
+        title = { Text("Scaffold Repository Docs Suite") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "Generate structured Markdown specs, SRE runbooks, security policies, cultivation/lore docs, and .github/ templates into Room.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = kestrel.textMuted
+                )
+                RepoDocCategory.entries.forEach { category ->
+                    val checked = category in selected
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = checked,
+                            onCheckedChange = { isChecked ->
+                                selected = if (isChecked) selected + category else selected - category
+                            },
+                            modifier = Modifier.testTag("docs_cat_${category.name}")
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${category.title} (${RepoDocsBlueprint.countFor(category)})",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = category.summary,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = kestrel.textMuted
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onScaffold(selected) },
+                enabled = selected.isNotEmpty(),
+                modifier = Modifier.testTag("confirm_scaffold_docs_suite_button")
+            ) {
+                Text("Scaffold $selectedFileCount Files")
             }
         },
         dismissButton = {

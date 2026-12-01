@@ -169,7 +169,9 @@ fun FileTreeNavigator(
     onSelectFile: (CachedFileEntity) -> Unit,
     modifier: Modifier = Modifier,
     showSearchBar: Boolean = true,
-    headerTitle: String = "Explorer"
+    headerTitle: String = "Explorer",
+    gitModifiedPaths: Set<String> = emptySet(),
+    gitUntrackedPaths: Set<String> = emptySet()
 ) {
     val kestrel = LocalKestrelColors.current
     var searchQuery by remember { mutableStateOf("") }
@@ -335,6 +337,8 @@ fun FileTreeNavigator(
                             selectedFileKey = selectedFileKey,
                             expandedState = expandedState,
                             forceExpandAll = searchQuery.isNotBlank(),
+                            gitModifiedPaths = gitModifiedPaths,
+                            gitUntrackedPaths = gitUntrackedPaths,
                             onSelectFile = onSelectFile
                         )
                     }
@@ -350,6 +354,8 @@ private fun FileTreeNodeRow(
     selectedFileKey: String?,
     expandedState: MutableMap<String, Boolean>,
     forceExpandAll: Boolean,
+    gitModifiedPaths: Set<String>,
+    gitUntrackedPaths: Set<String>,
     onSelectFile: (CachedFileEntity) -> Unit
 ) {
     val kestrel = LocalKestrelColors.current
@@ -416,6 +422,8 @@ private fun FileTreeNodeRow(
                                 selectedFileKey = selectedFileKey,
                                 expandedState = expandedState,
                                 forceExpandAll = forceExpandAll,
+                                gitModifiedPaths = gitModifiedPaths,
+                                gitUntrackedPaths = gitUntrackedPaths,
                                 onSelectFile = onSelectFile
                             )
                         }
@@ -478,6 +486,20 @@ private fun FileTreeNodeRow(
                         style = MaterialTheme.typography.labelSmall,
                         color = kestrel.textDim,
                         maxLines = 1
+                    )
+                }
+                val isGitModified = node.fullPath in gitModifiedPaths
+                val isGitUntracked = node.fullPath in gitUntrackedPaths
+                if (isGitModified || isGitUntracked) {
+                    Text(
+                        text = if (isGitModified) "M" else "U",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isGitModified) kestrel.amber else kestrel.emerald,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(if (isGitModified) kestrel.amberContainer else kestrel.emeraldContainer)
+                            .padding(horizontal = 5.dp, vertical = 1.dp)
                     )
                 }
                 Box(

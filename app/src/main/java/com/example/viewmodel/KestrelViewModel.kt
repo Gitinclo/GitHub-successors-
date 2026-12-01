@@ -16,9 +16,15 @@ import com.example.core.CdcChunker
 import com.example.core.Mesh3DData
 import com.example.core.ObjMeshParser
 import com.example.core.Phase1BlueprintFiles
+import com.example.core.RepoDocCategory
+import com.example.core.RepoDocsBlueprint
 import com.example.core.SymbolIndexer
 import com.example.data.ai.KestrelAiService
+import com.example.data.ai.McpCoordinationEvent
+import com.example.data.ai.McpToolDescriptor
 import com.example.data.ai.McpToolTrace
+import com.example.data.ai.McpWorkspaceContextInput
+import com.example.data.ai.McpWorkspaceManager
 import com.example.data.ai.ProposedStackedDiff
 import com.example.data.cloud.AgentPersona
 import com.example.data.cloud.AgentThreadDoc
@@ -27,7 +33,14 @@ import com.example.data.cloud.FederatedRemoteDoc
 import com.example.data.cloud.KestrelCloudRepository
 import com.example.data.cloud.RepositoryDoc
 import com.example.data.cloud.StackedDiffDoc
+import com.example.data.git.GitCredentials
+import com.example.data.git.GitRemoteSyncManager
+import com.example.data.git.GitWorkingTreeFile
+import com.example.data.local.AgentMemoryEntity
 import com.example.data.local.CachedFileEntity
+import com.example.data.local.CdcAssetVersionEntity
+import com.example.data.local.CdcLocalStorageEngine
+import com.example.data.local.CdcLocalStoreStats
 import com.example.data.local.IndexedSymbolEntity
 import com.example.data.local.KestrelDatabase
 import com.example.data.local.PendingSyncOpEntity
@@ -48,6 +61,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -73,6 +87,10 @@ class KestrelViewModel(
     private val localDao = localDb.localDao()
     private val prefsStore = WorkspacePreferences(appContext)
     private val aiService = KestrelAiService()
+    private val cdcStorageEngine = CdcLocalStorageEngine(localDao)
+    private val mcpWorkspaceManager = McpWorkspaceManager(localDao, aiService)
+    private val gitSyncManager = GitRemoteSyncManager(appContext)
+    private val sessionGitCredentials = mutableMapOf<String, GitCredentials>()
 
     val prefsState: StateFlow<WorkspacePrefsState> = prefsStore.prefsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), WorkspacePrefsState())
@@ -106,6 +124,36 @@ class KestrelViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
+    val cdcAssetVersions: StateFlow<List<CdcAssetVersionEntity>> = prefsState
+        .flatMapLatest { prefs ->
+            val repoId = resolveEffectiveRepoId(prefs.selectedRepoId)
+            if (repoId.isBlank()) flowOf(emptyList()) else localDao.observeCdcAssetVersions(repoId)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val cdcLocalStats: StateFlow<CdcLocalStoreStats> = combine(
+        localDao.observeCdcBlockCount(),
+        localDao.observeCdcPhysicalBytes(),
+        cdcAssetVersions
+    ) { blockCount, physicalBytes, versions ->
+        CdcLocalStoreStats(
+            totalUniqueBlocks = blockCount,
+            physicalStoredBytes = physicalBytes,
+            totalVersionCount = versions.size,
+            logicalTotalBytes = versions.sumOf { it.totalBytes }
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), CdcLocalStoreStats())
+
+    val agentMemories: StateFlow<List<AgentMemoryEntity>> = prefsState
+        .flatMapLatest { prefs ->
+            val repoId = resolveEffectiveRepoId(prefs.selectedRepoId)
+            if (repoId.isBlank()) flowOf(emptyList()) else localDao.observeAgentMemories(repoId)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val mcpTools: StateFlow<List<McpToolDescriptor>> = mcpWorkspaceManager.discoveredTools
+    val lastMcpProbe: StateFlow<McpToolTrace?> = mcpWorkspaceManager.lastToolProbe
+
     val pendingSyncOps: StateFlow<List<PendingSyncOpEntity>> =
         localDao.observePendingOps(currentUserId)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
@@ -125,6 +173,9 @@ class KestrelViewModel(
 
     private val _assetVaultState = MutableStateFlow(AssetVaultUiState())
     val assetVaultState: StateFlow<AssetVaultUiState> = _assetVaultState.asStateFlow()
+
+    private val _gitSyncState = MutableStateFlow(GitSyncUiState())
+    val gitSyncState: StateFlow<GitSyncUiState> = _gitSyncState.asStateFlow()
 
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
@@ -228,6 +279,7 @@ class KestrelViewModel(
             } else {
                 _githubImportState.update { it.copy(pullRequestsForActiveRepo = emptyList()) }
             }
+            refreshGitStatusForRepo(repoId)
         }
     }
 
@@ -825,6 +877,9 @@ class KestrelViewModel(
                 cloudRepo.updateRepoSymbolCount(repoId, localDao.countSymbolsForRepo(repoId))
             }
             _selectedFileContent.value = updated
+            if (gitSyncManager.mirrorFileToWorkingTree(repoId, filePath, newContent)) {
+                refreshGitStatusForRepo(repoId)
+            }
             appendConsoleLog(
                 category = "LOCAL_IO",
                 message = "Saved $filePath locally (${updated.sizeBytes} B, ${extracted.size} AST symbols)",
@@ -873,6 +928,9 @@ class KestrelViewModel(
                 cloudRepo.updateRepoSymbolCount(repoId, localDao.countSymbolsForRepo(repoId))
             }
             _selectedFileContent.value = entity
+            if (gitSyncManager.mirrorFileToWorkingTree(repoId, cleanPath, initialContent)) {
+                refreshGitStatusForRepo(repoId)
+            }
             appendConsoleLog(
                 category = "LOCAL_IO",
                 message = "Created workspace file $cleanPath (${syms.size} symbols)",
@@ -954,46 +1012,95 @@ class KestrelViewModel(
         }
     }
 
-    fun runEditorAiAssist(filePath: String, codeContent: String, instruction: String) {
+    fun runEditorAiAssist(
+        filePath: String,
+        codeContent: String,
+        instruction: String,
+        baselineContent: String = codeContent,
+        persona: AgentPersona = AgentPersona.AST_REVIEWER,
+        multiAgentPipeline: Boolean = false
+    ) {
         val cleanInstruction = instruction.trim()
         if (cleanInstruction.isBlank()) return
+        val repoId = resolveEffectiveRepoId()
+        val activeRepo = currentRepos().firstOrNull { it.id == repoId }
+
         viewModelScope.launch {
-            _editorAiAssistState.value = EditorAiAssistState.Streaming("Routing to gemini-3.8-flash…")
+            _editorAiAssistState.value = EditorAiAssistState.Streaming(
+                text = "",
+                activeStepLabel = "Discovering & executing MCP tools…"
+            )
             appendConsoleLog(
-                category = "EDITOR_AI",
-                message = "Streaming Plan/Refactor assist for $filePath",
+                category = "MCP_EDITOR",
+                message = if (multiAgentPipeline) {
+                    "Coordinating Architect → Reviewer → Security pipeline on $filePath"
+                } else {
+                    "Running ${persona.label} via MCP tools on $filePath"
+                },
                 level = ConsoleLogLevel.AI,
                 modelId = "gemini-3.8-flash"
             )
             try {
-                var finalOutput = ""
-                val contextPayload = buildString {
-                    appendLine("File Path: $filePath")
-                    appendLine("Current File Source:")
-                    appendLine(codeContent.take(10000))
-                }
-                aiService.streamAgentResponse(
-                    persona = AgentPersona.AST_REVIEWER,
-                    userPrompt = cleanInstruction,
-                    workspaceContext = contextPayload
-                ).collect { chunk ->
-                    finalOutput = chunk
-                    _editorAiAssistState.value = EditorAiAssistState.Streaming(chunk)
-                }
-                _editorAiAssistState.value = EditorAiAssistState.Completed(finalOutput)
-                appendConsoleLog(
-                    category = "EDITOR_AI",
-                    message = "Completed inline Gemini assist for $filePath (${finalOutput.length} chars)",
-                    level = ConsoleLogLevel.SUCCESS,
-                    modelId = "gemini-3.8-flash",
-                    digestSource = finalOutput
+                val contextInput = McpWorkspaceContextInput(
+                    repo = activeRepo,
+                    activeFilePath = filePath,
+                    activeFileContent = codeContent,
+                    activeFileBaseline = baselineContent,
+                    diffs = currentDiffs(),
+                    assets = currentAssets()
                 )
+                mcpWorkspaceManager.coordinateAgents(
+                    prompt = cleanInstruction,
+                    primaryPersona = persona,
+                    multiAgentPipeline = multiAgentPipeline,
+                    generateDiffProposal = false,
+                    input = contextInput
+                ).collect { event ->
+                    when (event) {
+                        is McpCoordinationEvent.ToolExecuted -> {
+                            _editorAiAssistState.value = EditorAiAssistState.Streaming(
+                                text = "",
+                                activeStepLabel = "Executed ${event.trace.toolName} (${event.trace.latencyMs}ms)",
+                                traces = event.allTraces
+                            )
+                        }
+                        is McpCoordinationEvent.AgentStarted -> {
+                            _editorAiAssistState.value = EditorAiAssistState.Streaming(
+                                text = (_editorAiAssistState.value as? EditorAiAssistState.Streaming)?.text.orEmpty(),
+                                activeStepLabel = "Step ${event.stepIndex}/${event.totalSteps}: ${event.persona.label} streaming…",
+                                traces = (_editorAiAssistState.value as? EditorAiAssistState.Streaming)?.traces.orEmpty()
+                            )
+                        }
+                        is McpCoordinationEvent.TokenChunk -> {
+                            _editorAiAssistState.value = EditorAiAssistState.Streaming(
+                                text = event.accumulatedText,
+                                activeStepLabel = "${event.persona.label} • gemini-3.8-flash",
+                                traces = event.traces
+                            )
+                        }
+                        is McpCoordinationEvent.Completed -> {
+                            _editorAiAssistState.value = EditorAiAssistState.Completed(
+                                text = event.finalText,
+                                traces = event.traces,
+                                recalledMemoriesCount = event.recalledMemoriesCount,
+                                proposal = event.proposal
+                            )
+                            appendConsoleLog(
+                                category = "MCP_EDITOR",
+                                message = "MCP coordination complete on $filePath (${event.traces.size} tools, ${event.recalledMemoriesCount} memories)",
+                                level = ConsoleLogLevel.SUCCESS,
+                                modelId = "gemini-3.8-flash",
+                                digestSource = event.finalText
+                            )
+                        }
+                    }
+                }
             } catch (e: TimeoutCancellationException) {
-                _editorAiAssistState.value = EditorAiAssistState.Error("Gemini editor assist timed out after 60s.")
+                _editorAiAssistState.value = EditorAiAssistState.Error("Gemini MCP coordination timed out after 60s.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _editorAiAssistState.value = EditorAiAssistState.Error(e.localizedMessage ?: "Editor AI assist failed.")
+                _editorAiAssistState.value = EditorAiAssistState.Error(e.localizedMessage ?: "Editor MCP coordination failed.")
             }
         }
     }
@@ -1052,6 +1159,374 @@ class KestrelViewModel(
         }
     }
 
+    fun scaffoldRepoDocsSuite(
+        repoId: String,
+        categories: Set<RepoDocCategory>,
+        onDone: (firstFileKey: String) -> Unit = {}
+    ) {
+        if (repoId.isBlank()) {
+            _snackbarMessage.value = "Create or select a repository first"
+            return
+        }
+        viewModelScope.launch {
+            val generated = withContext(Dispatchers.Default) {
+                RepoDocsBlueprint.buildFilesForCategories(categories)
+            }
+            if (generated.isEmpty()) return@launch
+            val entities = withContext(Dispatchers.Default) {
+                val now = System.currentTimeMillis()
+                generated.map { bp ->
+                    CachedFileEntity(
+                        fileKey = "$repoId::${bp.path}",
+                        repoId = repoId,
+                        path = bp.path,
+                        language = bp.language,
+                        sizeBytes = bp.content.toByteArray(Charsets.UTF_8).size,
+                        content = bp.content,
+                        cachedAtMs = now
+                    )
+                }
+            }
+            localDao.upsertFiles(entities)
+            if (gitSyncManager.mirrorFilesToWorkingTree(repoId, entities) > 0) {
+                refreshGitStatusForRepo(repoId)
+            }
+            val anchor = entities.firstOrNull { it.path == "Four-Path Cultivation.md" }
+                ?: entities.firstOrNull { it.path == "discipline.md" }
+                ?: entities.firstOrNull { it.path == "README.md" }
+                ?: entities.first()
+            _selectedFileContent.value = anchor
+            appendConsoleLog(
+                category = "DOCS_SUITE",
+                message = "Scaffolded ${entities.size} docs & .github files across ${categories.size.coerceAtLeast(1)} suite(s) into Room tree",
+                level = ConsoleLogLevel.SUCCESS,
+                digestSource = "${repoId}::${entities.size}::${anchor.path}"
+            )
+            _snackbarMessage.value = "Scaffolded ${entities.size} documentation files into Explorer"
+            onDone(anchor.fileKey)
+        }
+    }
+
+    // --- JGIT REMOTE SYNCHRONIZATION LAYER (CLONE / INIT / PULL / PUSH / BRANCH) ---
+
+    fun refreshGitStatusForRepo(repoId: String = resolveEffectiveRepoId()) {
+        if (repoId.isBlank()) return
+        viewModelScope.launch {
+            val status = gitSyncManager.inspectStatus(repoId)
+            _gitSyncState.update {
+                it.copy(
+                    status = status,
+                    lastError = if (it.status?.repoId != repoId) null else it.lastError,
+                    lastResultMessage = if (it.status?.repoId != repoId) null else it.lastResultMessage
+                )
+            }
+        }
+    }
+
+    fun cloneGitRemoteRepo(
+        remoteUrl: String,
+        branch: String = "",
+        username: String = "",
+        token: String = ""
+    ) {
+        val cleanUrl = remoteUrl.trim()
+        if (!cleanUrl.startsWith("https://") && !cleanUrl.startsWith("http://")) {
+            _gitSyncState.update { it.copy(lastError = "Enter a valid https:// Git repository URL") }
+            return
+        }
+        val slug = cleanUrl
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .removeSuffix(".git")
+            .trimEnd('/')
+            .split('/')
+            .takeLast(2)
+            .joinToString("/")
+            .ifBlank { "git/repository" }
+        val explicitId = KestrelCloudRepository.sanitizeDocId("git_$slug")
+        val creds = if (token.isNotBlank()) GitCredentials(username, token) else null
+
+        viewModelScope.launch {
+            _gitSyncState.update {
+                it.copy(
+                    isBusy = true,
+                    activeOperation = "CLONE",
+                    progressText = "Cloning $slug via JGit…",
+                    lastError = null,
+                    lastResultMessage = null
+                )
+            }
+            val outcome = gitSyncManager.cloneRemote(
+                repoId = explicitId,
+                remoteUrl = cleanUrl,
+                branch = branch,
+                credentials = creds,
+                onProgress = { msg ->
+                    _gitSyncState.update { it.copy(progressText = msg) }
+                }
+            )
+            if (!outcome.success) {
+                appendConsoleLog("JGIT", outcome.summary, ConsoleLogLevel.ERROR)
+                _gitSyncState.update {
+                    it.copy(isBusy = false, activeOperation = null, progressText = null, lastError = outcome.summary)
+                }
+                _snackbarMessage.value = outcome.summary
+                return@launch
+            }
+
+            if (creds != null) {
+                sessionGitCredentials[explicitId] = creds
+            }
+
+            val detectedLang = outcome.scannedFiles
+                .map { it.language }
+                .filter { it in setOf("kt", "go", "ts", "tsx", "py", "rs", "java", "swift", "js", "md") }
+                .groupingBy { it }
+                .eachCount()
+                .maxByOrNull { it.value }
+                ?.key
+                ?.uppercase() ?: "Multi"
+
+            val repoDoc = RepositoryDoc(
+                fullName = slug,
+                description = "Cloned via JGit from $cleanUrl",
+                defaultBranch = outcome.status?.currentBranch?.ifBlank { "main" } ?: "main",
+                language = detectedLang,
+                sourceType = "JGIT_CLONE",
+                remoteUrl = cleanUrl,
+                starsCount = 0,
+                symbolCount = 0,
+                mcpEnabled = true,
+                previewEnabled = true,
+                vaultEnabled = true
+            )
+            val savedRepoId = cloudRepo.createRepository(repoDoc, explicitId).getOrDefault(explicitId)
+            val indexedCount = syncWorkingTreeFilesToRoom(savedRepoId, outcome.scannedFiles)
+            prefsStore.setSelectedRepoId(savedRepoId)
+
+            appendConsoleLog(
+                category = "JGIT",
+                message = "${outcome.summary} • $indexedCount AST symbols indexed",
+                level = ConsoleLogLevel.SUCCESS,
+                digestSource = "${outcome.status?.headShortSha}::$slug"
+            )
+            _gitSyncState.update {
+                it.copy(
+                    isBusy = false,
+                    activeOperation = null,
+                    progressText = null,
+                    status = outcome.status,
+                    lastResultMessage = outcome.summary,
+                    lastError = null
+                )
+            }
+            _snackbarMessage.value = "Cloned $slug into local File Explorer"
+        }
+    }
+
+    fun initLocalGitForActiveRepo() {
+        val repoId = resolveEffectiveRepoId()
+        val activeRepo = currentRepos().firstOrNull { it.id == repoId } ?: return
+        val user = Firebase.auth.currentUser
+        val remoteCandidate = if (activeRepo.remoteUrl.startsWith("http")) {
+            if (activeRepo.remoteUrl.endsWith(".git")) activeRepo.remoteUrl else "${activeRepo.remoteUrl}.git"
+        } else ""
+
+        viewModelScope.launch {
+            _gitSyncState.update {
+                it.copy(isBusy = true, activeOperation = "INIT", progressText = "Initializing local .git…", lastError = null)
+            }
+            val files = localDao.getFilesForRepoOnce(repoId)
+            val outcome = gitSyncManager.initLocalRepoFromCache(
+                repoId = repoId,
+                remoteUrl = remoteCandidate,
+                defaultBranch = activeRepo.defaultBranch,
+                existingFiles = files,
+                authorName = user?.displayName ?: "Kestrel Developer",
+                authorEmail = user?.email ?: "dev@kestrel.local"
+            )
+            appendConsoleLog(
+                category = "JGIT",
+                message = outcome.summary,
+                level = if (outcome.success) ConsoleLogLevel.SUCCESS else ConsoleLogLevel.ERROR
+            )
+            _gitSyncState.update {
+                it.copy(
+                    isBusy = false,
+                    activeOperation = null,
+                    progressText = null,
+                    status = outcome.status ?: it.status,
+                    lastResultMessage = if (outcome.success) outcome.summary else null,
+                    lastError = if (outcome.success) null else outcome.summary
+                )
+            }
+            _snackbarMessage.value = outcome.summary
+        }
+    }
+
+    fun pullActiveGitRepo(username: String = "", token: String = "") {
+        val repoId = resolveEffectiveRepoId()
+        if (repoId.isBlank()) return
+        val creds = if (token.isNotBlank()) {
+            GitCredentials(username, token).also { sessionGitCredentials[repoId] = it }
+        } else {
+            sessionGitCredentials[repoId]
+        }
+
+        viewModelScope.launch {
+            _gitSyncState.update {
+                it.copy(isBusy = true, activeOperation = "PULL", progressText = "Fetching & pulling origin…", lastError = null)
+            }
+            val outcome = gitSyncManager.pullRemote(
+                repoId = repoId,
+                credentials = creds,
+                onProgress = { msg -> _gitSyncState.update { it.copy(progressText = msg) } }
+            )
+            if (outcome.success && outcome.scannedFiles.isNotEmpty()) {
+                syncWorkingTreeFilesToRoom(repoId, outcome.scannedFiles)
+            }
+            appendConsoleLog(
+                category = "JGIT",
+                message = outcome.summary,
+                level = if (outcome.success) ConsoleLogLevel.SUCCESS else ConsoleLogLevel.ERROR,
+                digestSource = outcome.status?.headShortSha
+            )
+            _gitSyncState.update {
+                it.copy(
+                    isBusy = false,
+                    activeOperation = null,
+                    progressText = null,
+                    status = outcome.status ?: it.status,
+                    lastResultMessage = if (outcome.success) outcome.summary else null,
+                    lastError = if (outcome.success) null else outcome.summary
+                )
+            }
+            _snackbarMessage.value = outcome.summary
+        }
+    }
+
+    fun commitAndPushActiveGitRepo(
+        commitMessage: String,
+        remoteUrlOverride: String = "",
+        username: String = "",
+        token: String = "",
+        pushToRemote: Boolean = true
+    ) {
+        val repoId = resolveEffectiveRepoId()
+        if (repoId.isBlank()) return
+        val user = Firebase.auth.currentUser
+        val creds = if (token.isNotBlank()) {
+            GitCredentials(username, token).also { sessionGitCredentials[repoId] = it }
+        } else {
+            sessionGitCredentials[repoId]
+        }
+
+        viewModelScope.launch {
+            _gitSyncState.update {
+                it.copy(
+                    isBusy = true,
+                    activeOperation = if (pushToRemote) "PUSH" else "COMMIT",
+                    progressText = if (pushToRemote) "Committing & pushing to origin…" else "Creating local Git commit…",
+                    lastError = null
+                )
+            }
+            val outcome = gitSyncManager.commitAndPush(
+                repoId = repoId,
+                commitMessage = commitMessage,
+                authorName = user?.displayName ?: "Kestrel Developer",
+                authorEmail = user?.email ?: "dev@kestrel.local",
+                remoteUrlOverride = remoteUrlOverride,
+                credentials = creds,
+                pushAfterCommit = pushToRemote,
+                onProgress = { msg -> _gitSyncState.update { it.copy(progressText = msg) } }
+            )
+            appendConsoleLog(
+                category = "JGIT",
+                message = outcome.summary,
+                level = if (outcome.success) ConsoleLogLevel.AUDIT else ConsoleLogLevel.ERROR,
+                digestSource = outcome.status?.headShortSha
+            )
+            _gitSyncState.update {
+                it.copy(
+                    isBusy = false,
+                    activeOperation = null,
+                    progressText = null,
+                    status = outcome.status ?: it.status,
+                    lastResultMessage = if (outcome.success) outcome.summary else null,
+                    lastError = if (outcome.success) null else outcome.summary
+                )
+            }
+            _snackbarMessage.value = outcome.summary
+        }
+    }
+
+    fun checkoutActiveGitBranch(branchName: String, createNew: Boolean) {
+        val repoId = resolveEffectiveRepoId()
+        if (repoId.isBlank()) return
+        viewModelScope.launch {
+            _gitSyncState.update {
+                it.copy(isBusy = true, activeOperation = "CHECKOUT", progressText = "Switching branch to $branchName…", lastError = null)
+            }
+            val outcome = gitSyncManager.checkoutBranch(repoId, branchName, createNew)
+            if (outcome.success && outcome.scannedFiles.isNotEmpty()) {
+                syncWorkingTreeFilesToRoom(repoId, outcome.scannedFiles)
+            }
+            appendConsoleLog(
+                category = "JGIT",
+                message = outcome.summary,
+                level = if (outcome.success) ConsoleLogLevel.SUCCESS else ConsoleLogLevel.ERROR
+            )
+            _gitSyncState.update {
+                it.copy(
+                    isBusy = false,
+                    activeOperation = null,
+                    progressText = null,
+                    status = outcome.status ?: it.status,
+                    lastResultMessage = if (outcome.success) outcome.summary else null,
+                    lastError = if (outcome.success) null else outcome.summary
+                )
+            }
+            _snackbarMessage.value = outcome.summary
+        }
+    }
+
+    private suspend fun syncWorkingTreeFilesToRoom(
+        repoId: String,
+        files: List<GitWorkingTreeFile>
+    ): Int {
+        val now = System.currentTimeMillis()
+        val entities = files.map { f ->
+            CachedFileEntity(
+                fileKey = "$repoId::${f.relativePath}",
+                repoId = repoId,
+                path = f.relativePath,
+                language = f.language,
+                sizeBytes = f.sizeBytes,
+                content = f.content,
+                cachedAtMs = now
+            )
+        }
+        val symbols = withContext(Dispatchers.Default) {
+            entities.take(80).flatMap { file ->
+                SymbolIndexer.extractSymbols(file.content).map { sym ->
+                    IndexedSymbolEntity(
+                        repoId = repoId,
+                        filePath = file.path,
+                        symbolName = sym.name,
+                        symbolKind = sym.kind,
+                        lineNumber = sym.lineNumber,
+                        signature = sym.signature
+                    )
+                }
+            }
+        }
+        if (entities.isNotEmpty()) localDao.upsertFiles(entities)
+        localDao.clearSymbolsForRepo(repoId)
+        if (symbols.isNotEmpty()) localDao.insertSymbols(symbols)
+        cloudRepo.updateRepoSymbolCount(repoId, symbols.size)
+        return symbols.size
+    }
+
     private fun buildUnifiedDiffPatch(filePath: String, before: String, after: String): String {
         val patch = AstDiffEngine.buildUnifiedPatch(filePath, before, after)
         return if (patch.lines().none { it.startsWith("+") && !it.startsWith("+++") } && after.isNotEmpty()) {
@@ -1067,7 +1542,90 @@ class KestrelViewModel(
         _activePersona.value = persona
     }
 
-    fun runMultiAgentPrompt(prompt: String, generateDiffProposal: Boolean = false) {
+    fun toggleMcpTool(uri: String) {
+        mcpWorkspaceManager.toggleToolEnabled(uri)
+    }
+
+    fun probeMcpTool(
+        uri: String,
+        filePath: String? = null,
+        fileContent: String? = null,
+        fileBaseline: String? = null
+    ) {
+        val repoId = resolveEffectiveRepoId()
+        val activeRepo = currentRepos().firstOrNull { it.id == repoId }
+        viewModelScope.launch {
+            val trace = mcpWorkspaceManager.probeTool(
+                uri = uri,
+                queryHint = filePath ?: activeRepo?.fullName.orEmpty(),
+                input = McpWorkspaceContextInput(
+                    repo = activeRepo,
+                    activeFilePath = filePath,
+                    activeFileContent = fileContent,
+                    activeFileBaseline = fileBaseline,
+                    diffs = currentDiffs(),
+                    assets = currentAssets()
+                )
+            )
+            appendConsoleLog(
+                category = "MCP_PROBE",
+                message = "${trace.toolName} → ${trace.resultSummary} (${trace.latencyMs}ms)",
+                level = ConsoleLogLevel.INFO
+            )
+        }
+    }
+
+    fun saveAgentMemory(
+        title: String,
+        content: String,
+        memoryType: String = "DECISION",
+        fileContext: String? = null,
+        pinned: Boolean = true
+    ) {
+        val repoId = resolveEffectiveRepoId()
+        if (repoId.isBlank()) {
+            _snackbarMessage.value = "Select or create a repository before saving agent memory"
+            return
+        }
+        viewModelScope.launch {
+            localDao.insertAgentMemory(
+                AgentMemoryEntity(
+                    repoId = repoId,
+                    personaCode = _activePersona.value.code,
+                    memoryType = memoryType,
+                    title = title.trim().take(80),
+                    content = content.trim().take(600),
+                    fileContext = fileContext,
+                    pinned = pinned
+                )
+            )
+            appendConsoleLog(
+                category = "MCP_MEMORY",
+                message = "Persisted agent memory '$title' to local Room store",
+                level = ConsoleLogLevel.AUDIT,
+                digestSource = "$title::$content"
+            )
+            _snackbarMessage.value = "Saved persistent agent memory: ${title.take(36)}"
+        }
+    }
+
+    fun toggleAgentMemoryPin(memory: AgentMemoryEntity) {
+        viewModelScope.launch {
+            localDao.setAgentMemoryPinned(memory.id, !memory.pinned)
+        }
+    }
+
+    fun deleteAgentMemory(memoryId: Long) {
+        viewModelScope.launch {
+            localDao.deleteAgentMemory(memoryId)
+        }
+    }
+
+    fun runMultiAgentPrompt(
+        prompt: String,
+        generateDiffProposal: Boolean = false,
+        multiAgentPipeline: Boolean = false
+    ) {
         val cleanPrompt = prompt.trim()
         if (cleanPrompt.isBlank()) return
         val repoId = resolveEffectiveRepoId()
@@ -1076,98 +1634,59 @@ class KestrelViewModel(
 
         viewModelScope.launch {
             _aiStreamState.value = AiStreamState.ExecutingMcpTools
-            val traces = mutableListOf<McpToolTrace>()
-            val contextBuilder = StringBuilder()
-
-            // Execute real local MCP workspace tools against Room & Firestore state!
-            val t0 = System.currentTimeMillis()
-            val symbols = if (repoId.isNotBlank()) {
-                val keyword = cleanPrompt.split(Regex("""\W+""")).firstOrNull { it.length >= 4 } ?: ""
-                if (keyword.isNotBlank()) localDao.searchSymbols(repoId, keyword) else localDao.searchSymbols(repoId, "")
-            } else emptyList()
-            traces.add(
-                McpToolTrace(
-                    toolName = "mcp://search_symbols",
-                    argumentsJson = """{"repo":"${activeRepo?.fullName ?: "workspace"}","matches":${symbols.size}}""",
-                    resultSummary = symbols.take(5).joinToString(", ") { "${it.symbolKind} ${it.symbolName}" }
-                        .ifBlank { "No local symbols indexed yet" },
-                    latencyMs = (System.currentTimeMillis() - t0).toInt().coerceAtLeast(3)
-                )
-            )
-
-            val t1 = System.currentTimeMillis()
-            val repoDiffs = currentDiffs().filter { repoId.isBlank() || it.repoId == repoId }
-            traces.add(
-                McpToolTrace(
-                    toolName = "mcp://inspect_stack",
-                    argumentsJson = """{"repoId":"$repoId"}""",
-                    resultSummary = "${repoDiffs.size} stacked diffs (${repoDiffs.count { it.status != "MERGED" }} active)",
-                    latencyMs = (System.currentTimeMillis() - t1).toInt().coerceAtLeast(2)
-                )
-            )
-
-            val t2 = System.currentTimeMillis()
-            val lockedAssets = currentAssets().filter { it.locked }
-            traces.add(
-                McpToolTrace(
-                    toolName = "mcp://check_binary_locks",
-                    argumentsJson = """{"repoId":"$repoId"}""",
-                    resultSummary = "${lockedAssets.size} locked binary/3D asset(s)",
-                    latencyMs = (System.currentTimeMillis() - t2).toInt().coerceAtLeast(1)
-                )
-            )
-
-            val cachedFilesList = if (repoId.isNotBlank()) localDao.getFilesForRepoOnce(repoId) else emptyList()
-            contextBuilder.appendLine("Active Repository: ${activeRepo?.fullName ?: "No repository selected"} (${activeRepo?.language ?: "N/A"})")
-            contextBuilder.appendLine("Cached Source Files (${cachedFilesList.size}): ${cachedFilesList.take(8).joinToString { it.path }}")
-            contextBuilder.appendLine("Indexed Symbols:")
-            symbols.take(15).forEach { s ->
-                contextBuilder.appendLine("  - [${s.symbolKind}] ${s.symbolName} @ ${s.filePath}:${s.lineNumber} :: ${s.signature}")
-            }
-            contextBuilder.appendLine("Active Stacked Diffs:")
-            repoDiffs.take(6).forEach { d ->
-                contextBuilder.appendLine("  - ${d.title} [${d.layerTag}/${d.status}] +${d.additions}/-${d.deletions}")
-            }
-            if (lockedAssets.isNotEmpty()) {
-                contextBuilder.appendLine("Locked Assets: ${lockedAssets.joinToString { "${it.fileName} (v${it.versionNumber}, locked by ${it.lockedByName})" }}")
-            }
-
             try {
-                var finalOutput = ""
-                aiService.streamAgentResponse(
-                    persona = persona,
-                    userPrompt = cleanPrompt,
-                    workspaceContext = contextBuilder.toString()
-                ).collect { partial ->
-                    finalOutput = partial
-                    _aiStreamState.value = AiStreamState.Streaming(partial, traces)
-                }
-
-                var proposal: ProposedStackedDiff? = null
-                if (generateDiffProposal) {
-                    proposal = aiService.generateStructuredStackedDiff(
-                        goalPrompt = cleanPrompt,
-                        repoName = activeRepo?.fullName ?: "kestrel/workspace",
-                        contextSummary = contextBuilder.toString()
-                    ).getOrNull()
-                }
-
-                _aiStreamState.value = AiStreamState.Completed(
-                    text = finalOutput,
-                    traces = traces,
-                    proposal = proposal
+                val input = McpWorkspaceContextInput(
+                    repo = activeRepo,
+                    activeFilePath = _selectedFileContent.value?.path,
+                    activeFileContent = _selectedFileContent.value?.content,
+                    diffs = currentDiffs(),
+                    assets = currentAssets()
                 )
-
-                if (repoId.isNotBlank() && !prefsState.value.offlineDraftMode) {
-                    cloudRepo.createAgentThread(
-                        AgentThreadDoc(
-                            repoId = repoId,
-                            persona = persona.code,
-                            prompt = cleanPrompt,
-                            responseText = finalOutput,
-                            mcpToolsUsed = traces.map { it.toolName }
-                        )
-                    )
+                mcpWorkspaceManager.coordinateAgents(
+                    prompt = cleanPrompt,
+                    primaryPersona = persona,
+                    multiAgentPipeline = multiAgentPipeline,
+                    generateDiffProposal = generateDiffProposal,
+                    input = input
+                ).collect { event ->
+                    when (event) {
+                        is McpCoordinationEvent.ToolExecuted -> {
+                            _aiStreamState.value = AiStreamState.ExecutingMcpTools
+                        }
+                        is McpCoordinationEvent.AgentStarted -> Unit
+                        is McpCoordinationEvent.TokenChunk -> {
+                            _aiStreamState.value = AiStreamState.Streaming(event.accumulatedText, event.traces)
+                        }
+                        is McpCoordinationEvent.Completed -> {
+                            _aiStreamState.value = AiStreamState.Completed(
+                                text = event.finalText,
+                                traces = event.traces,
+                                proposal = event.proposal
+                            )
+                            appendConsoleLog(
+                                category = "MCP_AGENT",
+                                message = if (multiAgentPipeline) {
+                                    "Multi-agent handoff completed (${event.steps.size} agents, ${event.traces.size} MCP tools)"
+                                } else {
+                                    "${persona.label} completed (${event.traces.size} MCP tools, ${event.recalledMemoriesCount} memories)"
+                                },
+                                level = ConsoleLogLevel.AI,
+                                modelId = "gemini-3.8-flash",
+                                digestSource = event.finalText
+                            )
+                            if (repoId.isNotBlank() && !prefsState.value.offlineDraftMode) {
+                                cloudRepo.createAgentThread(
+                                    AgentThreadDoc(
+                                        repoId = repoId,
+                                        persona = if (multiAgentPipeline) AgentPersona.ARCHITECT.code else persona.code,
+                                        prompt = cleanPrompt,
+                                        responseText = event.finalText,
+                                        mcpToolsUsed = event.traces.map { it.toolName }
+                                    )
+                                )
+                            }
+                        }
+                    }
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "AI stream timeout", e)
@@ -1237,11 +1756,6 @@ class KestrelViewModel(
                     Triple(displayName, mime, rawBytes)
                 }
 
-                val knownChunks = currentAssets().flatMap { it.chunkHashes }.toSet()
-                val cdcResult = withContext(Dispatchers.Default) {
-                    CdcChunker.chunkBytes(bytes, knownChunks)
-                }
-
                 val assetKind = when {
                     fileName.endsWith(".obj", ignoreCase = true) ||
                         fileName.endsWith(".glb", ignoreCase = true) ||
@@ -1250,17 +1764,25 @@ class KestrelViewModel(
                     else -> "BINARY"
                 }
 
+                val priorCloudVersion = currentAssets()
+                    .filter { it.repoId == repoId && it.fileName.equals(fileName, ignoreCase = true) }
+                    .maxOfOrNull { it.versionNumber } ?: 0
+
+                val receipt = cdcStorageEngine.storeVersionedAsset(
+                    repoId = repoId,
+                    fileName = fileName,
+                    assetKind = assetKind,
+                    bytes = bytes,
+                    explicitVersionNumber = priorCloudVersion + 1
+                )
+                val cdcResult = receipt.chunkResult
+
                 val parsedMesh: Mesh3DData? = if (fileName.endsWith(".obj", ignoreCase = true)) {
                     withContext(Dispatchers.Default) {
                         ObjMeshParser.parseObj(fileName, String(bytes, Charsets.UTF_8))
                     }
                 } else null
 
-                val priorVersion = currentAssets()
-                    .filter { it.repoId == repoId && it.fileName.equals(fileName, ignoreCase = true) }
-                    .maxOfOrNull { it.versionNumber } ?: 0
-
-                val ownerName = Firebase.auth.currentUser?.displayName ?: "Developer"
                 val entry = AssetEntryDoc(
                     repoId = repoId,
                     fileName = fileName,
@@ -1268,26 +1790,32 @@ class KestrelViewModel(
                     assetKind = assetKind,
                     totalBytes = cdcResult.totalBytes,
                     chunkCount = cdcResult.chunkCount,
-                    uniqueChunkCount = cdcResult.uniqueChunkCount,
+                    uniqueChunkCount = receipt.newlyPersistedBlockCount,
                     dedupSavedBytes = cdcResult.dedupSavedBytes,
-                    versionNumber = priorVersion + 1,
+                    versionNumber = receipt.version.versionNumber,
                     rootSha256 = cdcResult.rootSha256,
-                    chunkHashes = cdcResult.chunkHashes,
+                    chunkHashes = cdcResult.chunkHashes.take(32),
                     locked = false,
                     lockedByName = "",
                     localUri = uri.toString()
                 )
                 cloudRepo.createAssetEntry(entry)
                     .onSuccess { assetId ->
+                        appendConsoleLog(
+                            category = "CDC_STORE",
+                            message = "Stored $fileName v${entry.versionNumber} in Room CDC (${receipt.newlyPersistedBlockCount} new blocks, ${cdcResult.dedupSavedBytes} B saved)",
+                            level = ConsoleLogLevel.SUCCESS,
+                            digestSource = cdcResult.rootSha256
+                        )
                         _assetVaultState.update {
                             it.copy(
                                 isChunking = false,
                                 activeMesh = parsedMesh ?: it.activeMesh,
                                 activeMeshAssetId = if (parsedMesh != null) assetId else it.activeMeshAssetId,
-                                lastChunkFeedback = "CDC chunked '$fileName' (${cdcResult.chunkCount} blocks, ${cdcResult.dedupSavedBytes} B deduplicated)"
+                                lastChunkFeedback = "Room CDC stored '$fileName' v${entry.versionNumber} (${cdcResult.chunkCount} blocks, ${receipt.newlyPersistedBlockCount} new, ${cdcResult.dedupSavedBytes} B deduplicated)"
                             )
                         }
-                        _snackbarMessage.value = "Versioned $fileName (v${priorVersion + 1}) via CDC"
+                        _snackbarMessage.value = "Versioned $fileName (v${entry.versionNumber}) in local CDC + cloud"
                     }
                     .onFailure { e ->
                         _assetVaultState.update { it.copy(isChunking = false) }
@@ -1313,12 +1841,19 @@ class KestrelViewModel(
             _assetVaultState.update { it.copy(isChunking = true) }
             val mesh = withContext(Dispatchers.Default) { ObjMeshParser.builtInMesh(meshPresetName) }
             val objPayload = withContext(Dispatchers.Default) { ObjMeshParser.formatObjFromMesh(mesh).toByteArray() }
-            val knownChunks = currentAssets().flatMap { it.chunkHashes }.toSet()
-            val cdc = withContext(Dispatchers.Default) { CdcChunker.chunkBytes(objPayload, knownChunks) }
             val fileName = "${meshPresetName.lowercase().replace(" ", "_")}.obj"
             val priorVer = currentAssets()
                 .filter { it.repoId == repoId && it.fileName == fileName }
                 .maxOfOrNull { it.versionNumber } ?: 0
+
+            val receipt = cdcStorageEngine.storeVersionedAsset(
+                repoId = repoId,
+                fileName = fileName,
+                assetKind = "MESH_3D",
+                bytes = objPayload,
+                explicitVersionNumber = priorVer + 1
+            )
+            val cdc = receipt.chunkResult
 
             val entry = AssetEntryDoc(
                 repoId = repoId,
@@ -1327,29 +1862,125 @@ class KestrelViewModel(
                 assetKind = "MESH_3D",
                 totalBytes = cdc.totalBytes,
                 chunkCount = cdc.chunkCount,
-                uniqueChunkCount = cdc.uniqueChunkCount,
+                uniqueChunkCount = receipt.newlyPersistedBlockCount,
                 dedupSavedBytes = cdc.dedupSavedBytes,
-                versionNumber = priorVer + 1,
+                versionNumber = receipt.version.versionNumber,
                 rootSha256 = cdc.rootSha256,
-                chunkHashes = cdc.chunkHashes,
+                chunkHashes = cdc.chunkHashes.take(32),
                 locked = false
             )
             cloudRepo.createAssetEntry(entry)
                 .onSuccess { assetId ->
+                    appendConsoleLog(
+                        category = "CDC_STORE",
+                        message = "Persisted 3D OBJ '$fileName' v${entry.versionNumber} (${cdc.chunkCount} CDC blocks, ${receipt.newlyPersistedBlockCount} written to Room)",
+                        level = ConsoleLogLevel.SUCCESS,
+                        digestSource = cdc.rootSha256
+                    )
                     _assetVaultState.update {
                         it.copy(
                             isChunking = false,
                             activeMesh = mesh,
                             activeMeshAssetId = assetId,
-                            lastChunkFeedback = "Chunked 3D OBJ '${fileName}' (${mesh.vertices.size} verts, ${cdc.chunkCount} CDC blocks)"
+                            lastChunkFeedback = "Room CDC stored '${fileName}' v${entry.versionNumber} (${mesh.vertices.size} verts, ${receipt.newlyPersistedBlockCount}/${cdc.chunkCount} new blocks)"
                         )
                     }
-                    _snackbarMessage.value = "Committed 3D mesh $fileName v${priorVer + 1}"
+                    _snackbarMessage.value = "Committed 3D mesh $fileName v${entry.versionNumber} to local CDC store"
                 }
                 .onFailure { err ->
                     _assetVaultState.update { it.copy(isChunking = false) }
                     _snackbarMessage.value = err.localizedMessage ?: "Failed to save 3D mesh"
                 }
+        }
+    }
+
+    fun createIncremental3DMeshVersion(fileName: String) {
+        val repoId = resolveEffectiveRepoId()
+        if (repoId.isBlank()) return
+        viewModelScope.launch {
+            _assetVaultState.update { it.copy(isChunking = true) }
+            val receipt = cdcStorageEngine.createIncrementalMeshRevision(
+                repoId = repoId,
+                fileName = fileName,
+                deltaComment = "Procedural rib refinement"
+            )
+            if (receipt == null) {
+                _assetVaultState.update { it.copy(isChunking = false) }
+                _snackbarMessage.value = "Chunk the base version locally first before creating an incremental delta"
+                return@launch
+            }
+            val cdc = receipt.chunkResult
+            val entry = AssetEntryDoc(
+                repoId = repoId,
+                fileName = fileName,
+                mimeType = "model/obj",
+                assetKind = receipt.version.assetKind,
+                totalBytes = cdc.totalBytes,
+                chunkCount = cdc.chunkCount,
+                uniqueChunkCount = receipt.newlyPersistedBlockCount,
+                dedupSavedBytes = cdc.dedupSavedBytes,
+                versionNumber = receipt.version.versionNumber,
+                rootSha256 = cdc.rootSha256,
+                chunkHashes = cdc.chunkHashes.take(32),
+                locked = false
+            )
+            cloudRepo.createAssetEntry(entry)
+                .onSuccess {
+                    val reusePct = receipt.deltaVsPrior?.reuseRatioPercent ?: cdc.dedupRatioPercent
+                    appendConsoleLog(
+                        category = "CDC_DELTA",
+                        message = "Incremental $fileName v${entry.versionNumber}: $reusePct% blocks reused (${receipt.newlyPersistedBlockCount} delta block(s) stored)",
+                        level = ConsoleLogLevel.AUDIT,
+                        digestSource = cdc.rootSha256
+                    )
+                    _assetVaultState.update {
+                        it.copy(
+                            isChunking = false,
+                            lastChunkFeedback = "Incremental v${entry.versionNumber}: $reusePct% CDC blocks reused • only ${receipt.newlyPersistedBlockCount} new block(s) written!"
+                        )
+                    }
+                    _snackbarMessage.value = "Created delta v${entry.versionNumber} ($reusePct% CDC block reuse)"
+                }
+                .onFailure { err ->
+                    _assetVaultState.update { it.copy(isChunking = false) }
+                    _snackbarMessage.value = err.localizedMessage ?: "Failed to sync incremental version"
+                }
+        }
+    }
+
+    fun verifyLocalCdcVersion(version: CdcAssetVersionEntity) {
+        viewModelScope.launch {
+            val result = cdcStorageEngine.reassembleAndVerify(version.versionKey)
+            if (result == null) {
+                _assetVaultState.update {
+                    it.copy(lastVerificationFeedback = "Missing local CDC blocks for ${version.fileName} v${version.versionNumber}")
+                }
+                return@launch
+            }
+            val parsedMesh = if (version.fileName.endsWith(".obj", ignoreCase = true)) {
+                withContext(Dispatchers.Default) {
+                    ObjMeshParser.parseObj(version.fileName, String(result.bytes, Charsets.UTF_8))
+                }
+            } else null
+
+            val msg = if (result.sha256Verified) {
+                "VERIFIED ${result.fileName} v${result.versionNumber}: reassembled ${result.bytes.size} B from ${result.reconstructedChunks} Room CDC blocks (SHA-256 matched)"
+            } else {
+                "CHECKSUM MISMATCH on ${result.fileName} v${result.versionNumber}"
+            }
+            appendConsoleLog(
+                category = "CDC_VERIFY",
+                message = msg,
+                level = if (result.sha256Verified) ConsoleLogLevel.SUCCESS else ConsoleLogLevel.ERROR,
+                digestSource = version.rootSha256
+            )
+            _assetVaultState.update {
+                it.copy(
+                    activeMesh = parsedMesh ?: it.activeMesh,
+                    lastVerificationFeedback = msg
+                )
+            }
+            _snackbarMessage.value = if (result.sha256Verified) "SHA-256 verified from local Room CDC blocks" else msg
         }
     }
 

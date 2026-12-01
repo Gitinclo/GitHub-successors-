@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -57,8 +58,12 @@ import com.example.data.cloud.RepositoryDoc
 import com.example.data.local.CachedFileEntity
 import com.example.data.local.IndexedSymbolEntity
 import com.example.data.remote.GitHubPullRequestDto
+import com.example.ui.components.CloneGitRemoteDialog
 import com.example.ui.components.EmptyWorkspaceCard
 import com.example.ui.components.FileTreeNavigator
+import com.example.ui.components.GitBranchDialog
+import com.example.ui.components.GitCommitPushDialog
+import com.example.ui.components.GitRemoteSyncCard
 import com.example.ui.components.ObsidianCard
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.TelemetryPill
@@ -67,6 +72,7 @@ import com.example.ui.theme.CodeTextStyle
 import com.example.ui.theme.LocalKestrelColors
 import com.example.viewmodel.CloudDataState
 import com.example.viewmodel.GitHubImportState
+import com.example.viewmodel.GitSyncUiState
 
 @Composable
 fun ReposScreen(
@@ -76,10 +82,16 @@ fun ReposScreen(
     indexedSymbols: List<IndexedSymbolEntity>,
     isLoadingFile: Boolean,
     githubState: GitHubImportState,
+    gitSyncState: GitSyncUiState,
     onSelectRepo: (String) -> Unit,
     onCreateNativeRepo: (name: String, desc: String, lang: String, branch: String) -> Unit,
     onSearchGitHub: (String) -> Unit,
     onImportGitHubRepo: (String) -> Unit,
+    onCloneGitRemote: (url: String, branch: String, username: String, token: String) -> Unit,
+    onInitLocalGit: () -> Unit,
+    onPullGitRemote: () -> Unit,
+    onCommitAndPushGit: (message: String, remoteUrlOverride: String, username: String, token: String, pushToRemote: Boolean) -> Unit,
+    onCheckoutGitBranch: (branchName: String, createNew: Boolean) -> Unit,
     onOpenFileInEditor: (RepositoryDoc, CachedFileEntity) -> Unit,
     onOpenCodeEditor: () -> Unit,
     onScaffoldPhase1: (String) -> Unit,
@@ -88,6 +100,9 @@ fun ReposScreen(
 ) {
     val kestrel = LocalKestrelColors.current
     var showImportDialog by remember { mutableStateOf(false) }
+    var showCloneDialog by remember { mutableStateOf(false) }
+    var showCommitPushDialog by remember { mutableStateOf(false) }
+    var showBranchDialog by remember { mutableStateOf(false) }
     var showCreateRepoDialog by remember { mutableStateOf(false) }
     var symbolSearchQuery by remember { mutableStateOf("") }
     var subTab by remember { mutableStateOf(0) } // 0=Files, 1=Symbols, 2=Open PRs
@@ -101,26 +116,35 @@ fun ReposScreen(
     ) {
         item {
             SectionHeader(
-                title = "Repositories & Code Intel",
-                subtitle = "Real public GitHub import + <50ms Room cache",
+                title = "Repositories & Git Sync",
+                subtitle = "JGit clone/pull/push + GitHub import + Room explorer",
                 trailing = {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         OutlinedButton(
                             onClick = { showCreateRepoDialog = true },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                             modifier = Modifier.testTag("create_repo_button")
                         ) {
                             Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
+                            Spacer(Modifier.width(3.dp))
                             Text("New")
+                        }
+                        OutlinedButton(
+                            onClick = { showCloneDialog = true },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("header_clone_git_button")
+                        ) {
+                            Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text("Clone")
                         }
                         Button(
                             onClick = { showImportDialog = true },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                             modifier = Modifier.testTag("import_github_button")
                         ) {
                             Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
+                            Spacer(Modifier.width(3.dp))
                             Text("GitHub")
                         }
                     }
@@ -303,6 +327,19 @@ fun ReposScreen(
                             }
                         }
 
+                        // JGit Remote Synchronization Card (Clone / Init / Pull / Commit & Push / Branch)
+                        item {
+                            GitRemoteSyncCard(
+                                activeRepo = activeRepo,
+                                gitSyncState = gitSyncState,
+                                onInitLocalGit = onInitLocalGit,
+                                onOpenCloneDialog = { showCloneDialog = true },
+                                onPullRemote = onPullGitRemote,
+                                onOpenCommitPushDialog = { showCommitPushDialog = true },
+                                onOpenBranchDialog = { showBranchDialog = true }
+                            )
+                        }
+
                         item {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 FilterChip(
@@ -379,11 +416,14 @@ fun ReposScreen(
                                     }
                                 } else {
                                     item {
+                                        val activeStatus = gitSyncState.status?.takeIf { it.repoId == activeRepo.id }
                                         FileTreeNavigator(
                                             files = cachedFiles,
                                             selectedFileKey = null,
                                             onSelectFile = { file -> onOpenFileInEditor(activeRepo, file) },
-                                            headerTitle = "${activeRepo.fullName.substringAfterLast('/')} Tree"
+                                            headerTitle = "${activeRepo.fullName.substringAfterLast('/')} Tree",
+                                            gitModifiedPaths = activeStatus?.modifiedPaths.orEmpty() + activeStatus?.stagedPaths.orEmpty(),
+                                            gitUntrackedPaths = activeStatus?.untrackedPaths.orEmpty()
                                         )
                                     }
                                 }
@@ -520,6 +560,43 @@ fun ReposScreen(
             onCreate = { name, desc, lang, branch ->
                 onCreateNativeRepo(name, desc, lang, branch)
                 showCreateRepoDialog = false
+            }
+        )
+    }
+
+    if (showCloneDialog) {
+        CloneGitRemoteDialog(
+            onDismiss = { showCloneDialog = false },
+            onClone = { url, branch, user, token ->
+                onCloneGitRemote(url, branch, user, token)
+                showCloneDialog = false
+            }
+        )
+    }
+
+    if (showCommitPushDialog) {
+        val status = gitSyncState.status
+        GitCommitPushDialog(
+            currentBranch = status?.currentBranch?.ifBlank { activeRepo?.defaultBranch ?: "main" } ?: "main",
+            existingRemoteUrl = status?.remoteUrl.orEmpty().ifBlank { activeRepo?.remoteUrl.orEmpty() },
+            dirtyCount = status?.dirtyCount ?: 0,
+            onDismiss = { showCommitPushDialog = false },
+            onExecute = { msg, remoteUrl, user, token, push ->
+                onCommitAndPushGit(msg, remoteUrl, user, token, push)
+                showCommitPushDialog = false
+            }
+        )
+    }
+
+    if (showBranchDialog) {
+        val status = gitSyncState.status
+        GitBranchDialog(
+            currentBranch = status?.currentBranch ?: activeRepo?.defaultBranch ?: "main",
+            localBranches = status?.localBranches.orEmpty().ifEmpty { listOf(activeRepo?.defaultBranch ?: "main") },
+            onDismiss = { showBranchDialog = false },
+            onCheckout = { branchName, createNew ->
+                onCheckoutGitBranch(branchName, createNew)
+                showBranchDialog = false
             }
         )
     }

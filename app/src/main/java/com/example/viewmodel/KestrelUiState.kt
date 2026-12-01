@@ -9,6 +9,7 @@ import com.example.data.cloud.AssetEntryDoc
 import com.example.data.cloud.FederatedRemoteDoc
 import com.example.data.cloud.RepositoryDoc
 import com.example.data.cloud.StackedDiffDoc
+import com.example.data.git.GitRepoStatus
 import com.example.data.local.CachedFileEntity
 import com.example.data.local.IndexedSymbolEntity
 import com.example.data.local.PendingSyncOpEntity
@@ -49,7 +50,17 @@ data class AssetVaultUiState(
     val isInspectingAssetId: String? = null,
     val activeMesh: Mesh3DData? = null,
     val activeMeshAssetId: String? = null,
-    val lastChunkFeedback: String? = null
+    val lastChunkFeedback: String? = null,
+    val lastVerificationFeedback: String? = null
+)
+
+data class GitSyncUiState(
+    val isBusy: Boolean = false,
+    val activeOperation: String? = null,
+    val progressText: String? = null,
+    val status: GitRepoStatus? = null,
+    val lastResultMessage: String? = null,
+    val lastError: String? = null
 )
 
 enum class ConsoleLogLevel {
@@ -73,8 +84,17 @@ data class ConsoleLogEntry(
 
 sealed interface EditorAiAssistState {
     data object Idle : EditorAiAssistState
-    data class Streaming(val text: String) : EditorAiAssistState
-    data class Completed(val text: String) : EditorAiAssistState
+    data class Streaming(
+        val text: String,
+        val activeStepLabel: String = "Coordinating MCP tools…",
+        val traces: List<McpToolTrace> = emptyList()
+    ) : EditorAiAssistState
+    data class Completed(
+        val text: String,
+        val traces: List<McpToolTrace> = emptyList(),
+        val recalledMemoriesCount: Int = 0,
+        val proposal: ProposedStackedDiff? = null
+    ) : EditorAiAssistState
     data class Error(val message: String) : EditorAiAssistState
 }
 

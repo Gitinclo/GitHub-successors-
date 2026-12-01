@@ -24,11 +24,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.rounded.ViewInAr
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -49,6 +52,8 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.data.cloud.AssetEntryDoc
 import com.example.data.cloud.RepositoryDoc
+import com.example.data.local.CdcAssetVersionEntity
+import com.example.data.local.CdcLocalStoreStats
 import com.example.ui.components.EmptyWorkspaceCard
 import com.example.ui.components.Mesh3DViewer
 import com.example.ui.components.ObsidianCard
@@ -64,8 +69,12 @@ fun AssetVaultScreen(
     assetsState: CloudDataState<List<AssetEntryDoc>>,
     activeRepo: RepositoryDoc?,
     vaultState: AssetVaultUiState,
+    cdcLocalStats: CdcLocalStoreStats,
+    cdcAssetVersions: List<CdcAssetVersionEntity>,
     onIngestUri: (Uri) -> Unit,
     onGenerate3DMesh: (String) -> Unit,
+    onCreateIncrementalMeshVersion: (String) -> Unit,
+    onVerifyLocalCdcVersion: (CdcAssetVersionEntity) -> Unit,
     onPreviewMesh: (AssetEntryDoc) -> Unit,
     onToggleLock: (AssetEntryDoc) -> Unit,
     onRunAiInspection: (AssetEntryDoc) -> Unit,
@@ -180,7 +189,198 @@ fun AssetVaultScreen(
             }
         }
 
-        // Deduplication Telemetry Strip
+        // Local Room CDC Block Store Telemetry Card
+        item {
+            ObsidianCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("local_cdc_block_store_card"),
+                borderColor = kestrel.cyan.copy(alpha = 0.45f)
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.Storage,
+                                contentDescription = null,
+                                tint = kestrel.cyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "LOCAL ROOM CDC BLOCK STORE",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = kestrel.cyan
+                            )
+                        }
+                        TelemetryPill(
+                            text = "${cdcLocalStats.compressionRatioPercent}% dedup",
+                            accentColor = kestrel.emerald,
+                            containerColor = kestrel.emeraldContainer
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("UNIQUE BLOCKS", style = MaterialTheme.typography.labelSmall, color = kestrel.textMuted)
+                            Text(
+                                "${cdcLocalStats.totalUniqueBlocks}",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("PHYSICAL DISK", style = MaterialTheme.typography.labelSmall, color = kestrel.textMuted)
+                            Text(
+                                formatByteSize(cdcLocalStats.physicalStoredBytes),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = kestrel.emerald
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("LOGICAL VERSIONS", style = MaterialTheme.typography.labelSmall, color = kestrel.textMuted)
+                            Text(
+                                "${cdcLocalStats.totalVersionCount} • ${formatByteSize(cdcLocalStats.logicalTotalBytes)}",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+
+                    if (!vaultState.lastVerificationFeedback.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(kestrel.emeraldContainer.copy(alpha = 0.45f))
+                                .border(1.dp, kestrel.emerald.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                                .padding(10.dp)
+                        ) {
+                            Text(
+                                text = vaultState.lastVerificationFeedback,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = kestrel.emerald
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Local CDC Version Manifests (Verify SHA-256 Reassembly & Create Incremental 3D Deltas)
+        if (cdcAssetVersions.isNotEmpty()) {
+            item {
+                Text(
+                    text = "Local CDC Version Manifests (${cdcAssetVersions.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+            }
+            items(cdcAssetVersions.take(6), key = { it.versionKey }) { version ->
+                ObsidianCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${version.fileName} • v${version.versionNumber}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${formatByteSize(version.totalBytes)} • sha256:${version.rootSha256.take(12)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = kestrel.textMuted
+                                )
+                            }
+                            TelemetryPill(
+                                text = "${version.reusePercentVsPrior}% reuse",
+                                accentColor = kestrel.emerald,
+                                containerColor = kestrel.emeraldContainer
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            TelemetryPill(
+                                text = "${version.chunkCount} blocks",
+                                accentColor = kestrel.cyan,
+                                containerColor = kestrel.cyanContainer
+                            )
+                            TelemetryPill(
+                                text = "${version.uniqueNewChunks} newly written",
+                                accentColor = kestrel.amber,
+                                containerColor = kestrel.amberContainer
+                            )
+                            TelemetryPill(
+                                text = "saved ${formatByteSize(version.dedupSavedBytes)}",
+                                accentColor = kestrel.emerald,
+                                containerColor = kestrel.emeraldContainer
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { onVerifyLocalCdcVersion(version) },
+                                modifier = Modifier.testTag("verify_cdc_version_${version.versionKey}")
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Verified,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = kestrel.emerald
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("Verify SHA-256", color = kestrel.emerald)
+                            }
+                            if (version.assetKind == "MESH_3D") {
+                                Button(
+                                    onClick = { onCreateIncrementalMeshVersion(version.fileName) },
+                                    enabled = !vaultState.isChunking,
+                                    modifier = Modifier.testTag("delta_mesh_${version.versionKey}")
+                                ) {
+                                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Delta v${version.versionNumber + 1}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cloud Deduplication Telemetry Strip
         if (filteredAssets.isNotEmpty()) {
             item {
                 Row(
@@ -189,7 +389,7 @@ fun AssetVaultScreen(
                 ) {
                     ObsidianCard(modifier = Modifier.weight(1f)) {
                         Column(Modifier.padding(12.dp)) {
-                            Text("STORED ASSETS", style = MaterialTheme.typography.labelSmall, color = kestrel.textMuted)
+                            Text("CLOUD ASSETS", style = MaterialTheme.typography.labelSmall, color = kestrel.textMuted)
                             Text(
                                 "${filteredAssets.size} • ${formatByteSize(totalBytes)}",
                                 style = MaterialTheme.typography.titleMedium,
@@ -199,7 +399,7 @@ fun AssetVaultScreen(
                     }
                     ObsidianCard(modifier = Modifier.weight(1f)) {
                         Column(Modifier.padding(12.dp)) {
-                            Text("CDC DEDUP SAVED", style = MaterialTheme.typography.labelSmall, color = kestrel.textMuted)
+                            Text("CLOUD DEDUP SAVED", style = MaterialTheme.typography.labelSmall, color = kestrel.textMuted)
                             Text(
                                 formatByteSize(totalDedupSaved),
                                 style = MaterialTheme.typography.titleMedium,
